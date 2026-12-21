@@ -16,7 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import TracebackType
@@ -86,6 +86,41 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` so that ``path`` holds either its old content or all of the new, never a part."""
+    out = _OpenFile(path)
+    out.write(text.encode("utf-8"))
+    out.seal()
+
+
+@dataclass(frozen=True)
+class WriterState:
+    """What a killed write needs to continue, taken right after a shard is sealed.
+
+    The counters cover the documents that were completely written before the one that crossed the shard
+    boundary. ``partial_tokens`` is how many of that document's tokens (its end token included) are already
+    in the sealed shards; the writer drops that many from it when the source replays it.
+    """
+
+    shards: tuple[ShardInfo, ...]
+    n_documents: int
+    n_skipped: int
+    n_end_tokens: int
+    partial_tokens: int
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+
+    @staticmethod
+    def from_json(text: str) -> WriterState:
+        try:
+            raw = json.loads(text)
+            shards = tuple(ShardInfo(**shard) for shard in raw.pop("shards"))
+            return WriterState(**raw, shards=shards)
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            raise ShardError(f"unreadable writer state: {error}") from error
+
+
 class _OpenFile:
     """A file being written under a temporary name, hashed as it goes."""
 
@@ -128,6 +163,7 @@ class ShardWriter:
         source_revision: str,
         tokenizer_sha256: str,
         shard_tokens: int = 2**28,
+        on_seal: Callable[[WriterState], None] | None = None,
     ) -> None:
         require(kind in KINDS, f"kind must be one of {KINDS}, got {kind!r}")
         require(0 <= end_id < vocab_size, f"end_id {end_id} is outside the vocabulary of {vocab_size}")
@@ -140,6 +176,7 @@ class ShardWriter:
         self._source_revision = source_revision
         self._tokenizer_sha256 = tokenizer_sha256
         self._shard_tokens = shard_tokens
+        self._on_seal = on_seal
         self._shards: list[ShardInfo] = []
         self._tokens_out: _OpenFile | None = None
         self._flags_out: _OpenFile | None = None
@@ -148,6 +185,16 @@ class ShardWriter:
         self._n_documents = 0
         self._n_skipped = 0
         self._n_end_tokens = 0
+        # Counters before the document being added, so a state saved mid-document leaves it out.
+        self._before_document = (0, 0, 0, 0)
+        # Tokens at the front of the next document that a restored writer has already sealed.
+        self._replay_tokens: NDArray[np.uint16] = np.empty(0, dtype=np.uint16)
+        self._replay_flags: NDArray[np.bool_] = np.empty(0, dtype=np.bool_)
+
+    @property
+    def n_tokens(self) -> int:
+        """Tokens added so far, including those in the shard still open."""
+        return self._n_tokens
 
     def __enter__(self) -> ShardWriter:
         if (self._directory / MANIFEST_NAME).exists():
@@ -202,8 +249,12 @@ class ShardWriter:
             if not flags.any():
                 self._n_skipped += 1
                 return
+        replayed = int(self._replay_tokens.size)
+        self._before_document = (self._n_documents, self._n_skipped, self._n_end_tokens, self._n_tokens - replayed)
         self._n_documents += 1
         self._n_end_tokens += int(np.count_nonzero(tokens == self._end_id))
+        if replayed:
+            tokens, flags = self._drop_replayed(tokens, flags)
         self._write(tokens.astype(TOKEN_DTYPE), flags)
 
     def _write(self, tokens: NDArray[np.generic], flags: NDArray[np.uint8] | None) -> None:
@@ -225,6 +276,96 @@ class ShardWriter:
             self._n_tokens += take
             if self._open_tokens == self._shard_tokens:
                 self._seal_shard()
+                if self._on_seal is not None:
+                    self._on_seal(self._state())
+
+    def _state(self) -> WriterState:
+        n_documents, n_skipped, n_end_tokens, tokens_before = self._before_document
+        require(self._open_tokens == 0, "a state is only taken right after a shard is sealed")
+        return WriterState(
+            shards=tuple(self._shards),
+            n_documents=n_documents,
+            n_skipped=n_skipped,
+            n_end_tokens=n_end_tokens,
+            partial_tokens=self._n_tokens - tokens_before,
+        )
+
+    def restore(self, state: WriterState) -> None:
+        """Continue a killed write from ``state``; call it right after entering, before any ``add``.
+
+        Checks every sealed shard against its hash, then deletes ``.tmp`` files and shard files that the
+        state does not list. The caller must replay the document that crossed the boundary next.
+        """
+        require(self._n_tokens == 0 and not self._shards, "restore must come before adding anything")
+        names: set[str] = set()
+        for index, shard in enumerate(state.shards):
+            name = f"shard-{index:05d}"
+            if shard.n_tokens != self._shard_tokens:
+                raise ShardError(f"{name} holds {shard.n_tokens} tokens but the shard size is {self._shard_tokens}")
+            if shard.tokens_file != f"{name}.u16" or (shard.targets_file is not None) != (self._kind == SFT):
+                raise ShardError(f"{name} does not belong to a {self._kind} write")
+            names.add(shard.tokens_file)
+            self._verify(shard.tokens_file, shard.n_tokens, TOKEN_DTYPE, shard.tokens_sha256)
+            if shard.targets_file is not None and shard.targets_sha256 is not None:
+                names.add(shard.targets_file)
+                self._verify(shard.targets_file, shard.n_tokens, FLAG_DTYPE, shard.targets_sha256)
+        for path in sorted(self._directory.iterdir()):
+            is_shard_file = path.name.startswith("shard-") and path.suffix in (".u16", ".flags")
+            if path.name.endswith(".tmp") or (is_shard_file and path.name not in names):
+                path.unlink()
+        sealed = len(state.shards) * self._shard_tokens
+        if not 0 <= state.partial_tokens <= sealed:
+            raise ShardError(f"partial_tokens {state.partial_tokens} is outside the {sealed} sealed tokens")
+        self._shards = list(state.shards)
+        self._n_tokens = sealed
+        self._n_documents = state.n_documents
+        self._n_skipped = state.n_skipped
+        self._n_end_tokens = state.n_end_tokens
+        self._replay_tokens, self._replay_flags = self._sealed_tail(state.partial_tokens)
+
+    def _verify(self, name: str, n_items: int, dtype: np.dtype[np.generic], sha256: str) -> None:
+        path = self._directory / name
+        if not path.is_file():
+            raise ShardError(f"sealed shard file {name} is missing")
+        if path.stat().st_size != n_items * dtype.itemsize:
+            raise ShardError(f"{name} has size {path.stat().st_size}, expected {n_items * dtype.itemsize}")
+        if _sha256_file(path) != sha256:
+            raise ShardError(f"{name} does not match its SHA-256 in the saved state")
+
+    def _sealed_tail(self, count: int) -> tuple[NDArray[np.uint16], NDArray[np.bool_]]:
+        """The last ``count`` sealed tokens and their target flags."""
+        tokens: list[NDArray[np.uint16]] = []
+        flags: list[NDArray[np.bool_]] = []
+        needed = count
+        # Bounded by the number of sealed shards; each pass takes from one shard or stops.
+        for shard in reversed(self._shards):
+            if needed == 0:
+                break
+            take = min(needed, shard.n_tokens)
+            raw = np.fromfile(self._directory / shard.tokens_file, dtype=TOKEN_DTYPE)
+            tokens.append(raw[shard.n_tokens - take :].astype(np.uint16))
+            if shard.targets_file is None:
+                flags.append(np.ones(take, dtype=np.bool_))
+            else:
+                raw_flags = np.fromfile(self._directory / shard.targets_file, dtype=FLAG_DTYPE)
+                flags.append(raw_flags[shard.n_tokens - take :].astype(np.bool_))
+            needed -= take
+        require(needed == 0, "partial_tokens is larger than the sealed shards")
+        return np.concatenate(tokens[::-1]) if tokens else np.empty(0, np.uint16), (
+            np.concatenate(flags[::-1]) if flags else np.empty(0, np.bool_)
+        )
+
+    def _drop_replayed(
+        self, tokens: NDArray[np.int64], flags: NDArray[np.uint8] | None
+    ) -> tuple[NDArray[np.int64], NDArray[np.uint8] | None]:
+        count = int(self._replay_tokens.size)
+        same_tokens = tokens.size >= count and np.array_equal(tokens[:count], self._replay_tokens)
+        same_flags = flags is None or (flags.size >= count and np.array_equal(flags[:count] != 0, self._replay_flags))
+        if not (same_tokens and same_flags):
+            raise ShardError("the source does not repeat the document that crossed the last sealed shard boundary")
+        self._replay_tokens = np.empty(0, dtype=np.uint16)
+        self._replay_flags = np.empty(0, dtype=np.bool_)
+        return tokens[count:], None if flags is None else flags[count:]
 
     def _seal_shard(self) -> None:
         tokens_out = expect(self._tokens_out, "no open shard to seal")
