@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "permissions": {
+    "ask": ["Bash(git push *)", "Bash(git push)"],
+    "deny": [
+      "Bash(runpodctl pod create *)",
+      "Bash(runpodctl pods create *)",
+      "Bash(runpodctl network-volume create *)",
+      "Bash(runpodctl network-volume delete *)",
+      "Bash(runpodctl serverless create *)",
+      "mcp__plugin_runpod_runpod__create-pod",
+      "mcp__plugin_runpod_runpod__create-cluster",
+      "mcp__plugin_runpod_runpod__create-endpoint",
+      "mcp__plugin_runpod_runpod__deploy-hub-repo",
+      "mcp__plugin_runpod_runpod__create-network-volume",
+      "mcp__plugin_runpod_runpod__create-global-volume",
+      "mcp__plugin_runpod_runpod__create-external-volume",
+      "mcp__plugin_runpod_runpod__delete-network-volume",
+      "mcp__plugin_runpod_runpod__delete-global-volume",
+      "mcp__plugin_runpod_runpod__delete-external-volume"
+    ]
+  }
+}
