@@ -125,6 +125,20 @@ def test_cached_decode_equals_full_forward():
     assert (cached - full).abs().max().item() < 1e-5
 
 
+def test_forward_depends_on_rope_theta():
+    torch.manual_seed(0)
+    model = Transformer(TINY).eval()
+    other = Transformer(dataclasses.replace(TINY, rope_theta=500.0)).eval()
+    other.load_state_dict(model.state_dict())
+    ids = torch.randint(0, TINY.vocab_size, (1, 16))
+
+    with torch.no_grad():
+        base = model.logits(model(ids))
+        changed = other.logits(other(ids))
+
+    assert (base - changed).abs().max().item() > 1e-3
+
+
 def test_changing_a_future_token_leaves_earlier_logits_unchanged():
     torch.manual_seed(0)
     model = Transformer(TINY).eval()
