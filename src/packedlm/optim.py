@@ -7,7 +7,7 @@ averaged over every target in a step, so micro-batches with fewer targets do not
 import dataclasses
 import math
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 import torch.nn.functional as F
@@ -164,18 +164,18 @@ def training_step(
         (part_sum / n_targets).backward()  # pyright: ignore[reportUnknownMemberType] -- torch stubs
         total += part_sum.detach().float()
 
-    loss = float(total) / n_targets
-    if not math.isfinite(loss):
-        optimizer.zero_grad(set_to_none=True)
-        raise FloatingPointError(f"loss is not finite at step {step}: {loss}")
-    try:
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm, error_if_nonfinite=True)
-    except RuntimeError as err:
-        optimizer.zero_grad(set_to_none=True)
-        raise FloatingPointError(f"gradient norm is not finite at step {step}: {err}") from err
+    # Not error_if_nonfinite=True: that reads the norm on the host inside clip_grad_norm_, and the loss would need a
+    # second read. One transfer carries both, and the check below keeps a non-finite gradient from the optimizer.
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm, error_if_nonfinite=False)
+    host_values = cast(list[float], torch.stack([total / n_targets, grad_norm.float()]).tolist())  # pyright: ignore[reportUnknownMemberType] -- torch stubs
+    loss, grad_norm_value = host_values
+    for name, value in (("loss", loss), ("gradient norm", grad_norm_value)):
+        if not math.isfinite(value):
+            optimizer.zero_grad(set_to_none=True)
+            raise FloatingPointError(f"{name} is not finite at step {step}: {value}")
 
     lr = learning_rate(step, cfg)
     for group in optimizer.param_groups:
         group["lr"] = lr
     optimizer.step()  # pyright: ignore[reportUnknownMemberType] -- torch stubs
-    return StepResult(loss=loss, grad_norm=float(grad_norm), lr=lr, n_targets=n_targets)
+    return StepResult(loss=loss, grad_norm=grad_norm_value, lr=lr, n_targets=n_targets)

@@ -1,6 +1,7 @@
 import copy
 import dataclasses
 import math
+from unittest import mock
 
 import pytest
 import torch
@@ -445,3 +446,53 @@ def assert_same_state(actual: dict, expected: dict) -> None:
     for key, entry in expected["state"].items():
         for field, value in entry.items():
             assert torch.equal(actual["state"][key][field], value), f"state {key}.{field} changed"
+
+
+def test_unrelated_runtime_error_from_clipping_propagates_unchanged():
+    ids, targets = make_batch()
+    model = make_model()
+    optimizer = make_optimizer(model, STEP_CFG)
+
+    with (
+        mock.patch.object(
+            torch.nn.utils, "clip_grad_norm_", autospec=True, side_effect=RuntimeError("CUDA out of memory")
+        ),
+        pytest.raises(RuntimeError, match="CUDA out of memory"),
+    ):
+        training_step(model, optimizer, ids, targets, 0, STEP_CFG)
+
+    assert optimizer.state == {}
+
+
+def test_loss_and_gradient_norm_are_read_to_the_host_once_per_step(monkeypatch):
+    ids, targets = make_batch()
+    model = make_model()
+    optimizer = make_optimizer(model, STEP_CFG)
+    reads = {"tolist": 0, "item": 0, "float": 0}
+
+    def counting(name, original):
+        def wrapper(self, *args, **kwargs):
+            reads[name] += 1
+            return original(self, *args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(torch.Tensor, "tolist", counting("tolist", torch.Tensor.tolist))
+    monkeypatch.setattr(torch.Tensor, "item", counting("item", torch.Tensor.item))
+    monkeypatch.setattr(torch.Tensor, "__float__", counting("float", torch.Tensor.__float__))
+
+    # AdamW reads its own CPU step counters with .item(); those are not device transfers, so it is stubbed out.
+    with mock.patch.object(optimizer, "step", autospec=True):
+        training_step(model, optimizer, ids, targets, 0, STEP_CFG)
+
+    assert reads == {"tolist": 1, "item": 0, "float": 0}
+
+
+def test_non_finite_loss_and_gradient_errors_name_the_value():
+    ids, targets = make_batch()
+    model = make_model()
+    with torch.no_grad():
+        model.token_emb.weight[ids[0, 0]] = float("nan")
+
+    with pytest.raises(FloatingPointError, match=r"loss.*nan"):
+        training_step(model, make_optimizer(model, STEP_CFG), ids, targets, 0, STEP_CFG)
