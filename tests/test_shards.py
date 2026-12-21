@@ -439,3 +439,29 @@ def test_shard_is_flushed_to_disk_before_it_takes_its_final_name(tmp_path: Path,
     _write_plain(tmp_path, [[3, 4]], 2**20)
 
     assert events == ["fsync", "rename shard-00000.u16", "fsync", "rename manifest.json"]
+
+
+def _overwrite_first_token(directory: Path, value: int) -> None:
+    path = _shard_path(directory)
+    data = bytearray(path.read_bytes())
+    data[0:2] = value.to_bytes(2, "little")
+    path.write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("bad_id", [0xFFFF, VOCAB])
+def test_window_rejects_an_id_outside_the_vocabulary_in_a_damaged_shard(tmp_path: Path, bad_id: int):
+    _write_plain(tmp_path, [[3, 4, 5]], 2**20)
+    _overwrite_first_token(tmp_path, bad_id)
+    store = TokenStore(tmp_path, verify_hashes=False)
+
+    with pytest.raises(ShardError, match=rf"window 0.*token id {bad_id}"):
+        store.window(0, 3)
+
+
+def test_window_accepts_the_largest_id_in_the_vocabulary_in_an_edited_shard(tmp_path: Path):
+    _write_plain(tmp_path, [[3, 4, 5]], 2**20)
+    _overwrite_first_token(tmp_path, VOCAB - 1)
+
+    tokens, _ = TokenStore(tmp_path, verify_hashes=False).window(0, 3)
+
+    assert tokens.tolist() == [VOCAB - 1, 4, 5, END]

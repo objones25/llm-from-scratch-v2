@@ -313,4 +313,10 @@ class TokenStore:
                 flags.append(np.asarray(flag_map[position - base : end - base], dtype=np.bool_))
             position = end
         require(position == stop, "window was not filled")
-        return np.concatenate(tokens), np.concatenate(flags)
+        window_tokens = np.concatenate(tokens)
+        largest = int(window_tokens.max())
+        if largest >= self.manifest.vocab_size:
+            raise ShardError(
+                f"window {index} holds token id {largest}, outside the vocabulary of {self.manifest.vocab_size}"
+            )
+        return window_tokens, np.concatenate(flags)
