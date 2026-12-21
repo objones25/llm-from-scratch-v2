@@ -15,6 +15,7 @@ import torch
 from torch import nn
 from torch.optim import AdamW
 
+from packedlm import checkpoint
 from packedlm.checkpoint import (
     RETRY_WAIT_S,
     CheckpointError,
@@ -831,6 +832,65 @@ def test_kill_anywhere_in_the_first_save_means_none_or_the_new_checkpoint(tmp_pa
     loaded, model2, optimizer2 = load_fresh(CheckpointStore(tmp_path))
 
     assert_nothing_or_the_new_checkpoint(tmp_path, loaded, (model2, optimizer2), expected, files_before)
+
+
+def _record_directory_operations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    events: list[str] = []
+    real_replace, real_unlink, real_fsync_directory = os.replace, os.unlink, checkpoint._fsync_directory
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        real_replace(src, dst, *args, **kwargs)
+        events.append(f"replace:{Path(src).name}")
+
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_unlink(path, *args, **kwargs)
+        events.append(f"unlink:{Path(path).name}")
+
+    def fsync_directory(directory: Path) -> None:
+        real_fsync_directory(directory)
+        events.append("fsync-directory")
+
+    monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "unlink", unlink)
+    monkeypatch.setattr(checkpoint, "_fsync_directory", fsync_directory)
+    return events
+
+
+def test_every_pointer_rename_is_made_durable_before_the_next_pointer_or_any_deletion(tmp_path, monkeypatch):
+    train_and_save(CheckpointStore(tmp_path), {1: True, 2: False})
+    model, optimizer = make_training()
+    store = CheckpointStore(tmp_path)
+    events = _record_directory_operations(monkeypatch)
+
+    store.save(make_state(3), model, optimizer, is_best=True)
+
+    assert events == [
+        "replace:step_3.pt.tmp",
+        "fsync-directory",
+        "replace:best.json.tmp",
+        "fsync-directory",
+        "replace:latest.json.tmp",
+        "fsync-directory",
+        "unlink:step_1.pt",
+        "unlink:step_2.pt",
+    ]
+
+
+def test_a_latest_only_save_makes_the_pointer_durable_before_deleting_the_old_file(tmp_path, monkeypatch):
+    train_and_save(CheckpointStore(tmp_path), {1: True, 2: False})
+    model, optimizer = make_training()
+    store = CheckpointStore(tmp_path)
+    events = _record_directory_operations(monkeypatch)
+
+    store.save(make_state(3), model, optimizer, is_best=False)
+
+    assert events == [
+        "replace:step_3.pt.tmp",
+        "fsync-directory",
+        "replace:latest.json.tmp",
+        "fsync-directory",
+        "unlink:step_2.pt",
+    ]
 
 
 @killed_file_is_left_open

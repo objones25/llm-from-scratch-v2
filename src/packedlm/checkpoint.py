@@ -7,8 +7,8 @@ Layout of one directory:
   replaced atomically, after the file it names is complete, so a pointer never names a partial file.
 
 ``save`` order: write the temporary file, fsync it, read it back to hash it, rename it, then write
-``best.json`` (when ``is_best``), then ``latest.json``, then delete files no pointer names. Best goes first
-so that a kill between the two pointer writes leaves ``best.json`` naming the newest file, which is the
+``best.json`` (when ``is_best``), then ``latest.json``, fsyncing the directory after each rename, then
+delete files no pointer names. Best goes first so that a kill between the two pointer writes leaves ``best.json`` naming the newest file, which is the
 file ``load_newest`` resumes from; the other order could resume from a state whose ``best_val_loss`` is
 better than anything ``best.json`` points to.
 
@@ -187,9 +187,13 @@ class CheckpointStore:
         _fsync_directory(self._directory)
 
         pointer = _Pointer(file=name, step=state.step, sha256=digest)
+        # Each rename is made durable before the next step: a lost pointer rename must never be
+        # paired with a surviving deletion of the file that pointer used to name.
         if is_best:
             write_text_atomic(self._directory / f"{BEST}.json", pointer.to_json())
+            _fsync_directory(self._directory)
         write_text_atomic(self._directory / f"{LATEST}.json", pointer.to_json())
+        _fsync_directory(self._directory)
         self._step_floor = state.step
         logger.info("saved checkpoint %s (step %d, best=%s, sha256 %s)", name, state.step, is_best, digest)
         self._prune()
