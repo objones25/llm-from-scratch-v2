@@ -21,6 +21,7 @@ import logging
 import os
 import sys
 import time
+import traceback
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
@@ -405,7 +406,10 @@ def _add_batch[T: _HasPosition](
             continue
         ids, flags = next(encoded)
         started = time.perf_counter()
-        writer.add(ids, flags)
+        try:
+            writer.add(ids, flags)
+        except ShardError as error:  # only the replay check raises this: the source changed since the kill
+            raise PrepareError(f"cannot resume: {error}") from error
         seconds.write += time.perf_counter() - started
         if min_tokens is not None and writer.n_tokens >= min_tokens:
             return True
@@ -730,12 +734,44 @@ def _run(argv: Sequence[str] | None) -> int:
     return 0
 
 
+def _exit_code(stop: object) -> int:
+    """The process code for a ``SystemExit`` value: None and 0 succeed, other ints pass through, text fails."""
+    if stop is None:
+        return 0
+    if isinstance(stop, int):
+        return stop
+    sys.stderr.write(f"{stop}\n")
+    return 1
+
+
+def cli(argv: Sequence[str] | None = None) -> int:
+    """Run ``main`` and turn every way out of it into a printed message and a process code.
+
+    0 only when ``main`` returned 0; argparse's own code for usage errors; 130 for Ctrl-C; 1 for anything else.
+    stdout, stderr and the logging handlers are flushed whatever happened.
+    """
+    try:
+        code = main(argv)
+    except SystemExit as stop:
+        code = _exit_code(stop.code)
+    except KeyboardInterrupt:
+        sys.stderr.write("interrupted\n")
+        code = 130
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    finally:
+        for handler in logging.getLogger().handlers:
+            handler.flush()
+        sys.stdout.flush()
+        sys.stderr.flush()
+    return code
+
+
 if __name__ == "__main__":
-    code = main()
-    logging.shutdown()
-    sys.stdout.flush()
-    sys.stderr.flush()
     # With the source stopped part way through a parquet file, pyarrow's thread pool still holds the unread
     # row group, and its destructor waits for it forever at interpreter exit (seen on pyarrow 27.0.0, macOS:
-    # the process printed its summary and then never ended). Everything is on disk, so leave without teardown.
-    os._exit(code)
+    # the process printed its summary and then never ended). cli() has already printed and flushed everything,
+    # on success and on every error, so leave without teardown. Only this entry point does so: importing the
+    # module or calling main() or cli() never ends the process.
+    os._exit(cli())

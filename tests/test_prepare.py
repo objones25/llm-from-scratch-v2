@@ -1,7 +1,13 @@
 """Data preparation with plain Python documents: no network and no dataset library."""
 
+import io
 import itertools
 import json
+import logging
+import os
+import subprocess
+import sys
+import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
@@ -9,7 +15,7 @@ import numpy as np
 import pytest
 from tokenizers import CompiledTokenizer, Tokenizer
 
-from packedlm import prepare
+from packedlm import prepare, shards
 from packedlm.chat import Message, encode_conversation
 from packedlm.checks import CheckFailed
 from packedlm.prepare import (
@@ -22,7 +28,7 @@ from packedlm.prepare import (
     Summary,
     ValidationList,
 )
-from packedlm.shards import Manifest, TokenStore
+from packedlm.shards import Manifest, ShardError, TokenStore
 
 ROOT = Path(__file__).resolve().parent.parent
 END = 1
@@ -824,3 +830,302 @@ def test_groups_of_one_file_each_are_read_in_group_order():
 def test_groups_with_no_files_are_rejected():
     with pytest.raises(PrepareError, match="divide"):
         prepare.read_order((), ((), ()))
+
+
+# --- Resuming after a source that does not repeat the crossing document -------------------------------------
+
+
+def test_a_source_that_does_not_repeat_the_crossing_document_is_a_prepare_error(tmp_path: Path, tok: CompiledTokenizer):
+    texts = _texts(24)
+    with pytest.raises(Killed):
+        _build(tmp_path / "out", FakeSource(texts, kill_after=14), tok)
+    saved = json.loads((tmp_path / "out" / "progress.json").read_text())
+    crossing = saved["position"]["file_index"] * PER_FILE + saved["position"]["row"]
+    changed = list(texts)
+    changed[crossing] = "a completely different document"
+
+    with pytest.raises(PrepareError, match="does not repeat") as raised:
+        _build(tmp_path / "out", FakeSource(changed), tok)
+
+    assert saved["writer"]["partial_tokens"] > 0
+    assert isinstance(raised.value.__cause__, ShardError)
+
+
+# --- Every way out of the command line ---------------------------------------------------------------------
+
+
+class _CountingStream(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flushes = 0
+
+    def flush(self) -> None:
+        self.flushes += 1
+        super().flush()
+
+
+class _CountingHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.flushes = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        pass
+
+    def flush(self) -> None:
+        self.flushes += 1
+
+
+@pytest.fixture
+def no_os_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(code: int) -> None:
+        raise AssertionError(f"os._exit({code}) was called")
+
+    monkeypatch.setattr(os, "_exit", refuse)
+
+
+def _main_that(monkeypatch: pytest.MonkeyPatch, action: BaseException | int) -> None:
+    def fake_main(argv: Sequence[str] | None = None) -> int:
+        if isinstance(action, BaseException):
+            raise action
+        return action
+
+    monkeypatch.setattr(prepare, "main", fake_main)
+
+
+def test_cli_returns_zero_only_when_main_succeeds(monkeypatch: pytest.MonkeyPatch, no_os_exit: None):
+    _main_that(monkeypatch, 0)
+
+    assert prepare.cli([]) == 0
+
+
+def test_cli_passes_on_a_nonzero_code_from_main(monkeypatch: pytest.MonkeyPatch, no_os_exit: None):
+    _main_that(monkeypatch, 1)
+
+    assert prepare.cli([]) == 1
+
+
+def test_cli_prints_the_traceback_of_an_unexpected_error_and_returns_one(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], no_os_exit: None
+):
+    _main_that(monkeypatch, RuntimeError("surprise from deep inside"))
+
+    code = prepare.cli([])
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "Traceback" in err
+    assert "RuntimeError: surprise from deep inside" in err
+
+
+def test_cli_reports_a_keyboard_interrupt_with_code_130(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], no_os_exit: None
+):
+    _main_that(monkeypatch, KeyboardInterrupt())
+
+    code = prepare.cli([])
+
+    assert code == 130
+    assert "interrupted" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("stop", "expected"), [(0, 0), (None, 0), (2, 2), (130, 130)])
+def test_cli_keeps_the_code_of_a_system_exit(
+    monkeypatch: pytest.MonkeyPatch, no_os_exit: None, stop: int | None, expected: int
+):
+    _main_that(monkeypatch, SystemExit(stop))
+
+    assert prepare.cli([]) == expected
+
+
+def test_cli_prints_the_message_of_a_system_exit_with_text_and_returns_one(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], no_os_exit: None
+):
+    _main_that(monkeypatch, SystemExit("stopped for a reason"))
+
+    code = prepare.cli([])
+
+    assert code == 1
+    assert "stopped for a reason" in capsys.readouterr().err
+
+
+def test_cli_gives_argparses_own_code_for_a_usage_error(capsys: pytest.CaptureFixture[str], no_os_exit: None):
+    code = prepare.cli(["nonsense", "--out", "x"])
+
+    assert code == 2
+    assert "usage:" in capsys.readouterr().err
+
+
+def test_cli_gives_zero_for_help(capsys: pytest.CaptureFixture[str], no_os_exit: None):
+    code = prepare.cli(["--help"])
+
+    assert code == 0
+    assert "usage:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "action",
+    [0, 1, RuntimeError("x"), KeyboardInterrupt(), SystemExit(2)],
+    ids=["ok", "fail", "error", "ctrl-c", "exit"],
+)
+def test_cli_flushes_stdout_stderr_and_logging_whatever_happens(
+    monkeypatch: pytest.MonkeyPatch, no_os_exit: None, action: BaseException | int
+):
+    out, err, handler = _CountingStream(), _CountingStream(), _CountingHandler()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    logging.getLogger().addHandler(handler)
+    try:
+        _main_that(monkeypatch, action)
+
+        prepare.cli([])
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert (out.flushes >= 1, err.flushes >= 1, handler.flushes >= 1) == (True, True, True)
+
+
+def test_a_prepare_error_gives_code_one_through_cli(tmp_path: Path, no_os_exit: None, caplog: pytest.LogCaptureFixture):
+    argv = ["validation", "--out", str(tmp_path / "v"), "--validation-ids", str(tmp_path / "missing.json")]
+
+    assert prepare.cli(argv) == 1
+
+
+def _child(*args: str) -> tuple[subprocess.CompletedProcess[str], float]:
+    env = {**os.environ, "PYTHONPATH": str(ROOT / "src")}
+    started = time.perf_counter()
+    done = subprocess.run(  # noqa: S603 - fixed interpreter and module, arguments from the test
+        [sys.executable, "-m", "packedlm.prepare", *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env=env,
+        check=False,
+    )
+    return done, time.perf_counter() - started
+
+
+def test_a_real_process_that_fails_unexpectedly_prints_its_traceback_and_exits_with_one(tmp_path: Path):
+    done, seconds = _child("pretrain", "--out", str(tmp_path / "o"), "--tokenizer", str(tmp_path / "absent.json"))
+
+    assert done.returncode == 1
+    assert "Traceback" in done.stderr
+    assert "FileNotFoundError" in done.stderr
+    assert done.stdout == ""
+    assert seconds < 2
+
+
+def test_a_real_process_with_a_usage_error_exits_with_argparses_code(tmp_path: Path):
+    done, seconds = _child("nonsense")
+
+    assert done.returncode == 2
+    assert "usage:" in done.stderr
+    assert seconds < 2
+
+
+def test_a_real_process_asked_for_help_exits_with_zero():
+    done, _ = _child("--help")
+
+    assert done.returncode == 0
+    assert "usage:" in done.stdout
+
+
+# --- A kill leaves exactly what a kill leaves --------------------------------------------------------------
+
+
+def _arm_kill(patch: pytest.MonkeyPatch, where: str, nth: int) -> None:
+    """Make the process "die" the nth time it reaches a point between two file writes.
+
+    Nothing is cleaned up on the way out, as with SIGKILL: the writer's cleanup of open files is switched off,
+    so the disk holds what the dying process had written.
+    """
+    patch.setattr(shards._OpenFile, "discard", lambda _self: None)
+    calls = {"count": 0}
+
+    def reached() -> bool:
+        calls["count"] += 1
+        return calls["count"] == nth
+
+    if where == "progress-start":
+        original_write = prepare.write_text_atomic
+
+        def write(path: Path, text: str) -> None:
+            if path.name == "progress.json" and reached():
+                raise Killed
+            original_write(path, text)
+
+        patch.setattr(prepare, "write_text_atomic", write)
+        return
+
+    original_seal = shards._OpenFile.seal
+    suffix = {"progress-tmp": "progress.json", "flags-rename": ".flags"}[where]
+
+    def seal(self: shards._OpenFile) -> str:
+        if self.final.name.endswith(suffix) and reached():
+            self.file.flush()
+            self.file.close()
+            raise Killed  # the temporary file is complete but was never renamed
+        return original_seal(self)
+
+    patch.setattr(shards._OpenFile, "seal", seal)
+
+
+def _which_seal(which: str, full_shards: int) -> int:
+    """The 1-based number of the full shard at which to die; progress is only saved for full shards."""
+    return {"first": 1, "third": 3, "last": full_shards}[which]
+
+
+def _progress_shards(out: Path) -> int | None:
+    path = out / "progress.json"
+    return len(json.loads(path.read_text())["writer"]["shards"]) if path.exists() else None
+
+
+@pytest.mark.parametrize("which", ["first", "third", "last"])
+@pytest.mark.parametrize("where", ["progress-start", "progress-tmp"])
+def test_pretrain_killed_around_the_progress_file_resumes_to_the_uninterrupted_bytes(
+    tmp_path: Path, tok: CompiledTokenizer, monkeypatch: pytest.MonkeyPatch, where: str, which: str
+):
+    texts = _texts(24)
+    whole = _build(tmp_path / "whole", FakeSource(texts), tok)
+    nth = _which_seal(which, whole.tokens // 8)
+    with monkeypatch.context() as patch:
+        _arm_kill(patch, where, nth)
+        with pytest.raises(Killed):
+            _build(tmp_path / "crashed", FakeSource(texts), tok)
+    crashed = tmp_path / "crashed"
+
+    # Shard `nth` was renamed into place, but the progress file still describes `nth - 1` shards, or is absent.
+    assert (crashed / f"shard-{nth - 1:05d}.u16").exists()
+    assert _progress_shards(crashed) == (nth - 1 or None)
+    assert (crashed / "progress.json.tmp").exists() == (where == "progress-tmp")
+    assert not (crashed / "manifest.json").exists()
+
+    resumed = _build(crashed, FakeSource(texts), tok)
+
+    assert resumed == whole
+    assert _directory_bytes(crashed) == _directory_bytes(tmp_path / "whole")
+
+
+@pytest.mark.parametrize("which", ["first", "third", "last"])
+@pytest.mark.parametrize("where", ["progress-start", "progress-tmp", "flags-rename"])
+def test_sft_killed_between_file_writes_resumes_to_the_uninterrupted_bytes(
+    tmp_path: Path, tok: CompiledTokenizer, monkeypatch: pytest.MonkeyPatch, where: str, which: str
+):
+    conversations = _conversations(20)
+    whole = _sft(tmp_path / "whole", FakeConversations(conversations), tok)
+    nth = _which_seal(which, whole.tokens // 16)
+    with monkeypatch.context() as patch:
+        _arm_kill(patch, where, nth)
+        with pytest.raises(Killed):
+            _sft(tmp_path / "crashed", FakeConversations(conversations), tok)
+    crashed = tmp_path / "crashed"
+
+    assert (crashed / f"shard-{nth - 1:05d}.u16").exists()
+    assert (crashed / f"shard-{nth - 1:05d}.flags").exists() == (where != "flags-rename")
+    assert (crashed / f"shard-{nth - 1:05d}.flags.tmp").exists() == (where == "flags-rename")
+    assert not (crashed / "manifest.json").exists()
+
+    resumed = _sft(crashed, FakeConversations(conversations), tok)
+
+    assert resumed == whole
+    assert _directory_bytes(crashed) == _directory_bytes(tmp_path / "whole")
