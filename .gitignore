@@ -16,6 +16,8 @@ __pycache__/
 .mypy_cache/
 .hypothesis/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 dist/
 
