@@ -44,9 +44,13 @@ def bounded[T](iterable: Iterable[T], limit: int, name: str = "loop") -> Iterato
     """Yield from ``iterable``, failing if it produces more than ``limit`` items.
 
     Wraps any loop whose length you did not compute yourself, so an unbounded producer becomes a crash
-    instead of a hang.
+    instead of a hang. A limit below 1 fails here, at the call, not at the first ``next()``.
     """
     require(limit >= 1, f"{name}: bound must be at least 1, got {limit}")
+    return _bounded_items(iterable, limit, name)
+
+
+def _bounded_items[T](iterable: Iterable[T], limit: int, name: str) -> Iterator[T]:
     for count, item in enumerate(iterable, start=1):
         if count > limit:
             raise CheckFailed(f"{name} exceeded its bound of {limit} iterations")

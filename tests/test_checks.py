@@ -70,3 +70,9 @@ def test_bounded_stops_an_endless_producer():
 def test_bounded_rejects_a_limit_below_one(limit):
     with pytest.raises(CheckFailed, match=r"^loop: bound must be at least 1, got"):
         list(bounded(range(3), limit))
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_bounded_rejects_a_limit_below_one_before_any_item_is_requested(limit):
+    with pytest.raises(CheckFailed, match=r"^loop: bound must be at least 1, got"):
+        bounded(range(3), limit)
