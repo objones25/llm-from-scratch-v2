@@ -1,0 +1,41 @@
+{
+  "source": "Weights & Biases, entity objones25, project llm-training (TrainConfig.wandb_project default in the old repo, commit b991e01, src/llmtrain/training/config.py)",
+  "read_on": "2026-12-21",
+  "run": {
+    "id": "n1n3wbq5",
+    "name": "youthful-bush-26",
+    "state": "finished",
+    "created_at": "2026-08-17T16:29:07Z",
+    "final_step": 18500,
+    "val_loss": 2.799214093915878,
+    "val_loss_history_last_points": [
+      [
+        18000,
+        2.8028179599392797
+      ],
+      [
+        18500,
+        2.799214093915878
+      ]
+    ]
+  },
+  "resumes": {
+    "id": "phkm0o6l",
+    "name": "northern-dust-25",
+    "state": "failed",
+    "created_at": "2026-08-13T23:36:59Z",
+    "last_step": 13897,
+    "last_logged_val_loss": [
+      13500,
+      2.8538975254181893
+    ]
+  },
+  "how_identified": "Listed every run in the project. Two runs have max_steps 18500, d_model 1440, 20 layers, batch 32 x 8 accumulation, lr 3e-4, seed 42: phkm0o6l (failed at step 13897) and n1n3wbq5 (finished at step 18500, the only run that reached 18500). The history of n1n3wbq5 has its first val_loss at step 14000, after the failed run's last step, so it continues phkm0o6l. This is inferred from the step numbers: the config has no resume field. Owen chose n1n3wbq5 on 2026-12-21. Its val_loss at step 18500 is the summary value and the last history point, read through the W&B API at full precision.",
+  "evaluation_precision": {
+    "dtype": "bfloat16 autocast (weights float32) on CUDA; float32 on CPU or MPS",
+    "evidence": "src/llmtrain/training/train.py line 329: autocast_dtype = torch.bfloat16 if device.type == 'cuda' else None; the periodic evaluate() call (lines 370-377) passes autocast_dtype, train_cfg.use_amp and use_fused_ce_effective; the W&B config of both runs has use_amp true and use_fused_ce true, and use_fused_ce takes effect only on CUDA.",
+    "device_recorded": false,
+    "note": "The W&B config does not record the device. A CUDA pod is inferred from the training scale, not stated in the run."
+  },
+  "protocol": "mean of 31 batch means over 992 of the 1,000 validation documents, one document per row cut at 2,048 (see docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-design.md, What gets measured)"
+}

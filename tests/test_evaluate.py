@@ -21,6 +21,7 @@ from packedlm.evaluate import (
     Item,
     answer_prompts,
     arc_item,
+    benchmark_summary,
     bootstrap_interval,
     chance_level,
     correct_flags,
@@ -41,6 +42,7 @@ from packedlm.shards import PRETRAIN, SFT, ShardWriter, TokenStore
 
 CONFIG = ModelConfig(vocab_size=32, d_model=16, n_layers=2, n_heads=4, n_kv_heads=2, d_ff=24, rope_theta=10000.0)
 END = 31
+CPU = torch.device("cpu")
 
 
 def _model() -> Transformer:
@@ -458,7 +460,7 @@ def test_arc_item_rejects_an_answer_key_that_is_not_a_label():
         arc_item(row)
 
 
-def test_piqa_item_strips_the_solutions_and_keeps_the_label():
+def test_piqa_item_keeps_the_solutions_as_written_after_the_separating_space():
     row = {
         "goal": "dresser",
         "sol1": "replace drawer with bobby pin ",
@@ -467,8 +469,29 @@ def test_piqa_item_strips_the_solutions_and_keeps_the_label():
     }
 
     assert piqa_item(row) == Item(
-        "Question: dresser\nAnswer:", (" replace drawer with bobby pin", " finish, woodgrain with  bobby pin"), 1
+        "Question: dresser\nAnswer:", (" replace drawer with bobby pin ", " finish, woodgrain with  bobby pin "), 1
     )
+
+
+def test_piqa_item_does_not_strip_a_leading_space_either():
+    row = {"goal": "g", "sol1": " lead", "sol2": "trail ", "label": 0}
+
+    assert piqa_item(row).choices == ("  lead", " trail ")
+
+
+def test_hellaswag_title_markers_become_sentence_breaks_and_brackets_are_dropped():
+    row = {
+        "activity_label": "Sports",
+        "ctx_a": "A man plays. [title] Then",
+        "ctx_b": "he [header] runs",
+        "endings": ["x [title] y", "[step] z", "p", "q"],
+        "label": "0",
+    }
+
+    item = hellaswag_item(row)
+
+    assert item.context == "Sports: A man plays.. Then He runs"
+    assert item.choices == (" x. y", "  z", " p", " q")
 
 
 @pytest.mark.parametrize(
@@ -512,6 +535,28 @@ def test_read_items_refuses_an_empty_file(tmp_path):
         read_items(path, piqa_item)
 
 
+def test_benchmark_summary_labels_a_perfect_score_as_clear_of_chance():
+    summary = benchmark_summary(np.ones(40, dtype=np.bool_), 0.5, n_resamples=100)
+
+    assert summary["interval"] == pytest.approx([1.0, 1.0])
+    assert summary["score"] == pytest.approx(1.0)
+    assert (summary["chance"], summary["includes_chance"], summary["n"]) == pytest.approx((0.5, False, 40))
+
+
+def test_benchmark_summary_labels_a_coin_flip_score_as_including_chance():
+    summary = benchmark_summary(np.arange(40) % 2 == 0, 0.5, n_resamples=100)
+
+    assert summary["score"] == pytest.approx(0.5)
+    assert summary["includes_chance"] is True
+
+
+def test_benchmark_summary_labels_a_score_below_chance_as_clear_of_chance():
+    summary = benchmark_summary(np.zeros(40, dtype=np.bool_), 0.5, n_resamples=100)
+
+    assert summary["score"] == pytest.approx(0.0)
+    assert summary["includes_chance"] is False
+
+
 # --- scoring items and answering prompts -------------------------------------------------------------------
 
 WORDS = ["[UNK]", "[PAD]", *"abcdefghijklmnopqrstuvwxyz"[:20]]
@@ -529,13 +574,20 @@ def _encode(text: str) -> list[int]:
 
 def test_correct_flags_marks_each_item_by_whether_the_chosen_answer_is_the_labelled_one():
     model = _hand_model()
-    wrong = Item("a", ("a", "b"), 1)  # token 0 follows 0 most easily, so choice 0 wins
-    right = Item("a", ("a", "b"), 0)
+    wrong = Item("a", (" a", " b"), 1)  # token 0 follows 0 most easily, so choice 0 wins
+    right = Item("a", (" a", " b"), 0)
 
     flags = correct_flags(model, [right, wrong, right], lambda text: [WORDS.index(w) % 3 for w in text.split()])
 
     assert flags.tolist() == [True, False, True]
     assert flags.dtype == np.bool_
+
+
+def test_correct_flags_refuses_a_tokenizer_whose_separate_encoding_differs_from_the_joint_one():
+    merges_at_the_boundary = lambda text: [len(text)]  # noqa: E731 -- one token per string, so pieces never add up
+
+    with pytest.raises(EvaluationError, match="separately"):
+        correct_flags(_hand_model(), [Item("a", (" a", " b"), 0)], merges_at_the_boundary)
 
 
 def test_answer_prompts_wraps_each_prompt_in_the_chat_format_and_stops_at_the_end_token():
@@ -592,7 +644,10 @@ def _repo(path: Path) -> Path:
 
 def test_git_state_names_the_head_commit_of_a_clean_tree(tmp_path):
     repo = _repo(tmp_path / "repo")
-    (repo / "untracked.json").write_text("{}")  # the prompts file lives untracked, so it must not count as dirty
+    (repo / "artifacts").mkdir()
+    (repo / "artifacts" / "prompts.json").write_text(
+        "[]"
+    )  # the prompts file lives untracked, so it must not count as dirty
 
     state = git_state(repo, allow_dirty=False)
 
@@ -608,6 +663,14 @@ def test_git_state_refuses_a_dirty_tree_unless_allowed(tmp_path):
     assert git_state(repo, allow_dirty=True).dirty is True
 
 
+def test_git_state_counts_an_untracked_file_outside_artifacts_as_dirty(tmp_path):
+    repo = _repo(tmp_path / "repo")
+    (repo / "new_module.py").write_text("x = 1")
+
+    with pytest.raises(EvaluationError, match="uncommitted changes"):
+        git_state(repo, allow_dirty=False)
+
+
 def test_git_state_refuses_a_folder_that_is_not_a_repository(tmp_path):
     with pytest.raises(EvaluationError, match="git"):
         git_state(tmp_path, allow_dirty=False)
@@ -621,7 +684,7 @@ def _weights(directory: Path) -> Path:
 
 
 def _items() -> list[Item]:
-    return [Item("a b", ("c", "d"), 0), Item("e f", ("g", "h"), 1), Item("i j", ("k", "l", "m"), 2)]
+    return [Item("a b", (" c", " d"), 0), Item("e f", (" g", " h"), 1), Item("i j", (" k", " l", " m"), 2)]
 
 
 def test_result_file_names_its_weights_and_commit(tmp_path):
@@ -638,6 +701,7 @@ def test_result_file_names_its_weights_and_commit(tmp_path):
         benchmarks={"piqa": _items()},
         prompts=["a b", "c d"],
         allow_dirty=False,
+        device=CPU,
         max_new_tokens=3,
         n_resamples=50,
     )
@@ -652,7 +716,9 @@ def test_result_file_names_its_weights_and_commit(tmp_path):
     assert piqa["n"] == 3
     assert piqa["chance"] == pytest.approx((0.5 + 0.5 + 1 / 3) / 3)
     assert 0.0 <= piqa["interval"][0] <= piqa["score"] <= piqa["interval"][1] <= 1.0
-    assert piqa["includes_chance"] in (True, False)
+    assert piqa["includes_chance"] is includes_chance(tuple(piqa["interval"]), piqa["chance"])
+    assert result["scoring"] == "argmax of mean log-likelihood per answer token (not lm-eval acc or acc_norm)"
+    assert result["compute"] == {"dtype": "float32", "device": "cpu", "autocast": "none"}
     assert [a["prompt"] for a in result["answers"]] == ["a b", "c d"]
     assert list(out.parent.glob("*.tmp")) == []
 
@@ -672,6 +738,7 @@ def test_evaluate_weights_refuses_a_dirty_tree_before_writing_anything(tmp_path)
             benchmarks={},
             prompts=["a b"],
             allow_dirty=False,
+            device=CPU,
             max_new_tokens=2,
         )
 
@@ -695,19 +762,24 @@ def test_evaluate_weights_reports_both_validation_losses_for_a_base_model(tmp_pa
         benchmarks={},
         prompts=[],
         allow_dirty=False,
+        device=CPU,
         seq_len=8,
         rows_per_batch=2,
     )
 
     losses = json.loads(out.read_text())["losses"]
-    assert losses["old_protocol_loss"] == pytest.approx(
+    assert losses["old_protocol_loss"]["value"] == pytest.approx(
         old_protocol_loss(_model(), validation / "unpacked.npz", end_id=1), rel=1e-5
     )
-    assert losses["packed_loss"] == pytest.approx(
+    assert losses["packed_loss"]["value"] == pytest.approx(
         packed_loss(_model(), TokenStore(validation / "packed", verify_hashes=True), seq_len=8, rows_per_batch=2),
         rel=1e-5,
     )
     assert set(losses) == {"old_protocol_loss", "packed_loss"}
+    assert {k: (v["dtype"], v["device"], v["autocast"]) for k, v in losses.items()} == {
+        "old_protocol_loss": ("float32", "cpu", "none"),
+        "packed_loss": ("float32", "cpu", "none"),
+    }
 
 
 def test_evaluate_weights_reports_the_smoltalk_loss_for_a_chat_model(tmp_path):
@@ -727,13 +799,16 @@ def test_evaluate_weights_reports_the_smoltalk_loss_for_a_chat_model(tmp_path):
         benchmarks={},
         prompts=[],
         allow_dirty=False,
+        device=CPU,
         seq_len=8,
         rows_per_batch=2,
     )
 
     losses = json.loads(out.read_text())["losses"]
     expected = packed_loss(_model(), TokenStore(validation / "sft", verify_hashes=True), seq_len=8, rows_per_batch=2)
-    assert losses == {"smoltalk_loss": pytest.approx(expected, rel=1e-5)}
+    assert set(losses) == {"smoltalk_loss"}
+    assert losses["smoltalk_loss"]["value"] == pytest.approx(expected, rel=1e-5)
+    assert (losses["smoltalk_loss"]["dtype"], losses["smoltalk_loss"]["device"]) == ("float32", "cpu")
 
 
 # --- command line ------------------------------------------------------------------------------------------
@@ -757,6 +832,8 @@ def test_main_scores_a_base_model_without_prompts_or_downloads(tmp_path):
             "--validation",
             str(validation),
             "--allow-dirty",
+            "--device",
+            "cpu",
         ]
     )
 
@@ -778,5 +855,65 @@ def test_main_refuses_a_chat_model_without_prompts(tmp_path):
                 "chat",
                 "--validation",
                 str(tmp_path),
+            ]
+        )
+
+
+def _hand_weights(directory: Path) -> Path:
+    """Weights whose logits favour repeating the context token, with a tokenizer that maps a, b to ids 2, 3."""
+    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "[PAD]": 1, "a": 2, "b": 3}, unk_token="[UNK]"))  # noqa: S106 -- a tokenizer token
+    tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer_path = directory / "hand_tok.json"
+    tokenizer.save(str(tokenizer_path))
+    export_weights(_hand_model(), tokenizer_path, directory / "hand_weights")
+    return directory / "hand_weights"
+
+
+def _chance_labels(tmp_path: Path, answers: list[int]) -> dict[str, object]:
+    items = [Item("a", (" a", " b"), answer) for answer in answers]  # the model always prefers " a": answer 0 is right
+    out = tmp_path / "results.json"
+    evaluate_weights(
+        _hand_weights(tmp_path),
+        out,
+        repo=_repo(tmp_path / "repo"),
+        kind="chat",
+        validation=None,
+        benchmarks={"piqa": items},
+        prompts=[],
+        allow_dirty=False,
+        device=CPU,
+        n_resamples=200,
+    )
+    return json.loads(out.read_text())["benchmarks"]["piqa"]
+
+
+def test_a_benchmark_the_model_always_gets_right_is_written_as_clear_of_chance(tmp_path):
+    piqa = _chance_labels(tmp_path, [0] * 30)
+
+    assert (piqa["score"], piqa["chance"]) == pytest.approx((1.0, 0.5))
+    assert piqa["includes_chance"] is False
+
+
+def test_a_benchmark_the_model_gets_half_right_is_written_as_including_chance(tmp_path):
+    piqa = _chance_labels(tmp_path, [0] * 20 + [1] * 20)
+
+    assert (piqa["score"], piqa["chance"]) == pytest.approx((0.5, 0.5))
+    assert piqa["includes_chance"] is True
+
+
+def test_main_refuses_prompts_for_a_base_model(tmp_path):
+    with pytest.raises(SystemExit, match="--prompts"):
+        main(
+            [
+                "--weights",
+                str(tmp_path),
+                "--out",
+                str(tmp_path / "r.json"),
+                "--kind",
+                "base",
+                "--validation",
+                str(tmp_path),
+                "--prompts",
+                "p.json",
             ]
         )
