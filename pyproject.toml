@@ -5,7 +5,9 @@ description = "Retrain a 479M language model on packed data and compare it with 
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "datasets==5.2.0",
+    "huggingface-hub==2.8.0",
     "numpy==2.5.5",
+    "pyarrow==27.0.0",
     "safetensors==0.8.0",
     "tokenizers==1.0.0",
     "torch==2.16.0",

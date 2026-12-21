@@ -1,27 +1,79 @@
-"""Validation losses.
+"""Evaluation: validation losses, benchmark scores, greedy answers and the result file.
 
 ``packed_loss`` is the loss the new run optimizes. ``old_protocol_loss`` reimplements the old run's
 ``evaluate`` (one document per row, cut at the sequence length, mean of the batch means) so the base model can
-be compared with the old one on the same terms.
+be compared with the old one on the same terms. The old and new models go through the same functions here, so a
+difference between them is a difference between the models.
+
+    python -m packedlm.evaluate --weights DIR --out results.json --kind chat --validation DIR --prompts FILE
 """
 
+import argparse
+import hashlib
+import json
+import logging
 import math
-from collections.abc import Generator
+import re
+import shutil
+import subprocess
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
+import pyarrow.parquet as pq  # pyright: ignore[reportMissingTypeStubs] -- pyarrow ships no type stubs
 import torch
+from numpy.typing import NDArray
+from tokenizers import Tokenizer
 from torch import Tensor
 
 from packedlm.batches import IGNORE_INDEX
+from packedlm.chat import format_prompt
 from packedlm.checks import require
+from packedlm.convert import load_weights
+from packedlm.generate import generate_greedy
 from packedlm.model import Transformer
+from packedlm.obslog.setup import configure
 from packedlm.optim import summed_loss
-from packedlm.shards import TokenStore
+from packedlm.shards import TokenStore, sha256_file, write_text_atomic
 
-__all__ = ["old_protocol_loss", "packed_loss"]
+__all__ = [
+    "BENCHMARKS",
+    "EvaluationError",
+    "Item",
+    "answer_prompts",
+    "arc_item",
+    "bootstrap_interval",
+    "chance_level",
+    "correct_flags",
+    "evaluate_weights",
+    "git_state",
+    "hellaswag_item",
+    "includes_chance",
+    "load_prompts",
+    "main",
+    "old_protocol_loss",
+    "packed_loss",
+    "piqa_item",
+    "read_items",
+    "score_choices",
+]
+
+logger = logging.getLogger(__name__)
+
+SEQ_LEN = 2048
+ROWS_PER_BATCH = 8  # only memory depends on it: packed_loss gives the same value for any batch size
+MAX_NEW_TOKENS = 150  # as in the old README's examples
+N_PROMPTS = 200
+N_RESAMPLES = 10_000
+BOOTSTRAP_SEED = 0
+END_TOKEN = "[PAD]"  # noqa: S105 -- a tokenizer token, not a password; the end token of both models
+
+
+class EvaluationError(Exception):
+    """An operating error of an evaluation run: a dirty tree, no git, a malformed prompt file."""
 
 
 @contextmanager
@@ -113,3 +165,373 @@ def old_protocol_loss(
 def _finite(value: float) -> float:
     require(math.isfinite(value), f"validation loss is not finite: {value}")
     return value
+
+
+# --- Multiple-choice scoring ---------------------------------------------------------------------------------
+
+
+def score_choices(model: Transformer, context: Sequence[int], choices: Sequence[Sequence[int]]) -> int:
+    """Index of the choice with the highest mean log-likelihood per answer token given the context.
+
+    The first of equal scores wins. The choices are right-padded into one batch; attention is causal, so the
+    padding cannot change the score of an earlier position.
+    """
+    require(len(context) >= 1, "the context needs at least one token")
+    require(len(choices) >= 2, f"need at least two choices, got {len(choices)}")
+    require(all(len(choice) >= 1 for choice in choices), "a choice is empty")
+    width = len(context) + max(len(choice) for choice in choices)
+    if width > SEQ_LEN:
+        raise ValueError(f"context and answer take {width} positions; the model was trained on {SEQ_LEN}")
+    device = next(model.parameters()).device
+    ids = np.zeros((len(choices), width), dtype=np.int64)
+    for row, choice in enumerate(choices):
+        ids[row, : len(context) + len(choice)] = [*context, *choice]
+    with _evaluating(model):
+        logits = model.logits(model(torch.as_tensor(ids).to(device)))
+        log_probs = logits.float().log_softmax(dim=-1)
+        means = [
+            log_probs[row, len(context) - 1 :]  # rows past the answer are padding: gather reads only len(choice) rows
+            .gather(1, torch.as_tensor(choice, dtype=torch.long, device=device)[:, None])
+            .mean()
+            for row, choice in enumerate(choices)
+        ]
+        scores = _read_scalars(means)
+    return max(range(len(scores)), key=scores.__getitem__)  # max keeps the first of equal values
+
+
+def bootstrap_interval(correct: NDArray[np.bool_], seed: int, n_resamples: int = N_RESAMPLES) -> tuple[float, float]:
+    """95% percentile bootstrap interval of the share of True values.
+
+    Resampling n items with replacement from n zero-or-one outcomes gives a Binomial(n, p) count of ones, so the
+    resampled means are drawn directly instead of building n_resamples index arrays.
+    """
+    require(correct.dtype == np.bool_, f"correct must be a bool array, got {correct.dtype}")
+    require(correct.ndim == 1 and correct.size > 0, f"correct is empty or not 1-d: shape {correct.shape}")
+    require(n_resamples >= 1, f"n_resamples must be at least 1, got {n_resamples}")
+    n = int(correct.size)
+    counts = np.random.default_rng(seed).binomial(n, int(correct.sum()) / n, size=n_resamples)
+    low, high = np.percentile(counts / n, [2.5, 97.5])
+    return float(low), float(high)
+
+
+def includes_chance(interval: tuple[float, float], chance: float) -> bool:
+    return interval[0] <= chance <= interval[1]
+
+
+# --- Benchmarks ----------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Item:
+    """One multiple-choice question: the text before the answer, the answers (each with its leading space)."""
+
+    context: str
+    choices: tuple[str, ...]
+    answer: int
+
+    def __post_init__(self) -> None:
+        if len(self.choices) < 2:
+            raise ValueError(f"item needs at least two choices, got {len(self.choices)}")
+        if not 0 <= self.answer < len(self.choices):
+            raise ValueError(f"item answer {self.answer} is outside its {len(self.choices)} choices")
+        if not self.context.strip() or any(not choice.strip() for choice in self.choices):
+            raise ValueError("item has an empty context or choice")
+
+
+def _clean_hellaswag(text: str) -> str:
+    """The usual HellaSwag clean-up (as in lm-evaluation-harness, written from memory, not checked against it)."""
+    text = text.strip().replace(" [title]", ". ")
+    return re.sub(r"\[.*?\]", "", text).replace("  ", " ")
+
+
+def hellaswag_item(row: Mapping[str, Any]) -> Item:
+    context = _clean_hellaswag(f"{row['activity_label']}: {row['ctx_a']} {str(row['ctx_b']).capitalize()}")
+    return Item(context, tuple(" " + _clean_hellaswag(str(e)) for e in row["endings"]), int(row["label"]))
+
+
+def arc_item(row: Mapping[str, Any]) -> Item:
+    labels = [str(label) for label in row["choices"]["label"]]
+    key = str(row["answerKey"])
+    if key not in labels:
+        raise ValueError(f"answer key {key!r} is not among the labels {labels}")
+    return Item(
+        f"Question: {row['question']}\nAnswer:", tuple(" " + str(t) for t in row["choices"]["text"]), labels.index(key)
+    )
+
+
+def piqa_item(row: Mapping[str, Any]) -> Item:
+    solutions = (" " + str(row["sol1"]).strip(), " " + str(row["sol2"]).strip())
+    return Item(f"Question: {row['goal']}\nAnswer:", solutions, int(row["label"]))
+
+
+def chance_level(items: Sequence[Item]) -> float:
+    return sum(1 / len(item.choices) for item in items) / len(items)
+
+
+def read_items(path: Path, to_item: Callable[[Mapping[str, Any]], Item]) -> list[Item]:
+    read_table: Callable[..., Any] = pq.read_table  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType] -- pyarrow has no stubs
+    rows = cast(list[dict[str, Any]], read_table(path).to_pylist())
+    if not rows:
+        raise ValueError(f"{path} has no rows")
+    return [to_item(row) for row in rows]
+
+
+@dataclass(frozen=True)
+class Benchmark:
+    repo: str
+    revision: str  # the Hub commit of the repo, so the rows cannot change under a saved result
+    filename: str
+    n_items: int
+    to_item: Callable[[Mapping[str, Any]], Item]
+
+
+# Looked up on 2026-12-21. Each repo holds plain parquet files, so datasets 5.2.0 and pyarrow read them without a
+# loading script (the original PIQA repo, ybisk/piqa, is a script).
+BENCHMARKS: dict[str, Benchmark] = {
+    "hellaswag": Benchmark(
+        "Rowan/hellaswag",
+        "218ec52e09a7e7462a5400043bb9a69a41d06b76",
+        "data/validation-00000-of-00001.parquet",
+        10042,
+        hellaswag_item,
+    ),
+    "arc_easy": Benchmark(
+        "allenai/ai2_arc",
+        "210d026faf9955653af8916fad021475a3f00453",
+        "ARC-Easy/test-00000-of-00001.parquet",
+        2376,
+        arc_item,
+    ),
+    "piqa": Benchmark(
+        "lighteval/piqa",
+        "41782e6bf0ef7de82a2ca8a9feb1dca042837fae",
+        "plain_text/validation-00000-of-00001.parquet",
+        1838,
+        piqa_item,
+    ),
+}
+
+
+def load_benchmark(name: str) -> list[Item]:
+    """Download one benchmark split at its pinned revision and check that it has the standard size."""
+    import huggingface_hub  # imported here: scoring and its tests never need it
+
+    benchmark = BENCHMARKS[name]
+    download = cast(Callable[..., str], huggingface_hub.hf_hub_download)  # pyright: ignore[reportUnknownMemberType] -- overloaded
+    path = download(benchmark.repo, benchmark.filename, repo_type="dataset", revision=benchmark.revision)
+    items = read_items(Path(path), benchmark.to_item)
+    if len(items) != benchmark.n_items:
+        raise EvaluationError(f"{name}: {len(items)} items, expected {benchmark.n_items}")
+    return items
+
+
+Encode = Callable[[str], list[int]]
+
+
+def correct_flags(model: Transformer, items: Sequence[Item], encode: Encode) -> NDArray[np.bool_]:
+    """For each item, whether the model's highest-scoring choice is the labelled one.
+
+    The context and each choice are encoded separately, so a choice's leading space is a token of its own
+    rather than merging with the last word of the context.
+    """
+    flags = [
+        score_choices(model, encode(item.context), [encode(choice) for choice in item.choices]) == item.answer
+        for item in items
+    ]
+    return np.array(flags, dtype=np.bool_)
+
+
+# --- Greedy answers ------------------------------------------------------------------------------------------
+
+
+def load_prompts(path: Path, count: int = N_PROMPTS) -> list[str]:
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not all(isinstance(p, str) for p in cast(list[object], raw)):
+        raise ValueError(f"{path} must hold a JSON list of strings")
+    prompts = cast(list[str], raw)
+    if len(prompts) != count:
+        raise ValueError(f"{path}: expected {count} prompts, got {len(prompts)}")
+    if any(not p.strip() for p in prompts):
+        raise ValueError(f"{path}: a prompt is empty")
+    if len(set(prompts)) != len(prompts):
+        raise ValueError(f"{path}: prompts repeat")
+    return prompts
+
+
+def answer_prompts(
+    model: Transformer,
+    prompts: Sequence[str],
+    encode: Encode,
+    decode: Callable[[list[int]], str],
+    *,
+    end_id: int,
+    max_new_tokens: int,
+) -> list[dict[str, str]]:
+    """Greedy answer to each prompt in the chat format, stopping at the end token."""
+    return [
+        {
+            "prompt": prompt,
+            "answer": decode(generate_greedy(model, encode(format_prompt(prompt)), max_new_tokens, end_id)),
+        }
+        for prompt in prompts
+    ]
+
+
+# --- Provenance and the result file ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GitState:
+    commit: str
+    dirty: bool
+
+
+def _git(repo: Path, *args: str) -> str:
+    git = shutil.which("git")
+    if git is None:
+        raise EvaluationError("git is not installed")
+    try:
+        done = subprocess.run(  # noqa: S603 -- fixed argv, no shell
+            [git, "-C", str(repo), *args], check=True, capture_output=True, text=True, timeout=30
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise EvaluationError(f"git {' '.join(args)} failed in {repo}: {error}") from error
+    return done.stdout.strip()
+
+
+def git_state(repo: Path, *, allow_dirty: bool) -> GitState:
+    """The commit of the code being run. Untracked files do not count: the prompts file is kept untracked."""
+    commit = _git(repo, "rev-parse", "HEAD")
+    dirty = bool(_git(repo, "status", "--porcelain", "--untracked-files=no"))
+    if dirty and not allow_dirty:
+        raise EvaluationError(f"{repo} has uncommitted changes, so the result would not name the code that ran")
+    return GitState(commit, dirty)
+
+
+KINDS = ("base", "chat")
+
+
+def evaluate_weights(
+    weights: Path,
+    out: Path,
+    *,
+    repo: Path,
+    kind: str,
+    validation: Path | None,
+    benchmarks: Mapping[str, Sequence[Item]],
+    prompts: Sequence[str],
+    allow_dirty: bool,
+    seq_len: int = SEQ_LEN,
+    rows_per_batch: int = ROWS_PER_BATCH,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+    n_resamples: int = N_RESAMPLES,
+) -> None:
+    """Score the exported weights in ``weights`` and write ``out`` (atomically).
+
+    A base model gets the old-protocol and packed validation losses; a chat model gets the SmolTalk test loss.
+    Every benchmark and every prompt given is scored for either kind. ``validation`` is the directory written by
+    ``prepare validation``.
+    """
+    require(kind in KINDS, f"kind must be one of {KINDS}, got {kind!r}")
+    require(set(benchmarks) <= set(BENCHMARKS), f"unknown benchmarks {sorted(set(benchmarks) - set(BENCHMARKS))}")
+    git = git_state(repo, allow_dirty=allow_dirty)  # first: a dirty tree should cost no compute
+    model = load_weights(weights)
+    device = torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu")
+    model.to(device)
+    tokenizer = Tokenizer.from_file(str(weights / "tokenizer.json")).compile()
+    end_id = tokenizer.token_to_id(END_TOKEN)
+    require(end_id is not None, f"the tokenizer has no {END_TOKEN} token")
+
+    def encode(text: str) -> list[int]:
+        return tokenizer.encode(text).ids
+
+    losses: dict[str, float] = {}
+    if validation is not None:
+        if kind == "base":
+            losses["old_protocol_loss"] = old_protocol_loss(
+                model, validation / "unpacked.npz", end_id=cast(int, end_id)
+            )
+            losses["packed_loss"] = packed_loss(
+                model,
+                TokenStore(validation / "packed", verify_hashes=True),
+                seq_len=seq_len,
+                rows_per_batch=rows_per_batch,
+            )
+        else:
+            losses["smoltalk_loss"] = packed_loss(
+                model,
+                TokenStore(validation / "sft", verify_hashes=True),
+                seq_len=seq_len,
+                rows_per_batch=rows_per_batch,
+            )
+    results: dict[str, dict[str, Any]] = {}
+    datasets: dict[str, dict[str, Any]] = {}
+    for name, items in benchmarks.items():
+        logger.info("scoring %s: %d items", name, len(items))
+        correct = correct_flags(model, items, encode)
+        chance = chance_level(items)
+        interval = bootstrap_interval(correct, BOOTSTRAP_SEED, n_resamples)
+        results[name] = {
+            "score": float(correct.mean()),
+            "interval": list(interval),
+            "chance": chance,
+            "includes_chance": includes_chance(interval, chance),
+            "n": len(items),
+        }
+        benchmark = BENCHMARKS[name]
+        datasets[name] = {"repo": benchmark.repo, "revision": benchmark.revision, "file": benchmark.filename}
+    answers = answer_prompts(
+        model, prompts, encode, tokenizer.decode, end_id=cast(int, end_id), max_new_tokens=max_new_tokens
+    )
+    record = {
+        "kind": kind,
+        "weights_sha256": sha256_file(weights / "model.safetensors"),
+        "tokenizer_sha256": sha256_file(weights / "tokenizer.json"),
+        "git_commit": git.commit,
+        "git_dirty": git.dirty,
+        "script": "python -m packedlm.evaluate",
+        "datasets": datasets,
+        "bootstrap": {"seed": BOOTSTRAP_SEED, "n_resamples": n_resamples},
+        "prompts_sha256": hashlib.sha256(json.dumps(list(prompts)).encode()).hexdigest(),
+        "losses": losses,
+        "benchmarks": results,
+        "answers": answers,
+    }
+    write_text_atomic(out, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    logger.info("wrote %s", out)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m packedlm.evaluate", description="Score exported weights.")
+    parser.add_argument("--weights", type=Path, required=True, help="directory written by export_weights")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--kind", choices=KINDS, required=True)
+    parser.add_argument("--validation", type=Path, required=True, help="output directory of `prepare validation`")
+    parser.add_argument("--prompts", type=Path, default=None, help="JSON list of the 200 prompts (chat only)")
+    parser.add_argument(
+        "--allow-dirty", action="store_true", help="run on a tree with uncommitted changes (tests only)"
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    configure(level="INFO", fmt="json", service="packedlm-evaluate")
+    chat = args.kind == "chat"
+    if chat and args.prompts is None:
+        raise SystemExit("--prompts is required for a chat model")
+    evaluate_weights(
+        args.weights,
+        args.out,
+        repo=Path(__file__).resolve().parents[2],
+        kind=args.kind,
+        validation=args.validation,
+        benchmarks={name: load_benchmark(name) for name in BENCHMARKS} if chat else {},
+        prompts=load_prompts(args.prompts) if chat else [],
+        allow_dirty=args.allow_dirty,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

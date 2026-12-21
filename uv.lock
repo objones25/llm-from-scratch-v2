@@ -789,7 +789,9 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "datasets" },
+    { name = "huggingface-hub" },
     { name = "numpy" },
+    { name = "pyarrow" },
     { name = "safetensors" },
     { name = "tokenizers" },
     { name = "torch" },
@@ -810,7 +812,9 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = "==5.2.0" },
+    { name = "huggingface-hub", specifier = "==2.8.0" },
     { name = "numpy", specifier = "==2.5.5" },
+    { name = "pyarrow", specifier = "==27.0.0" },
     { name = "safetensors", specifier = "==0.8.0" },
     { name = "tokenizers", specifier = "==1.0.0" },
     { name = "torch", specifier = "==2.16.0" },
