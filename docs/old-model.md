@@ -31,3 +31,17 @@ Recovered on 2026-12-21 from the RunPod network volume `llm-inference-checkpoint
 ## Tokenizer
 
 Byte-level BPE with 32,768 distinct ids (0 to 32767) and 32,510 merges. `[UNK]` is 0 and `[PAD]` is 1; both are special tokens. It has no normalizer, post-processor, truncation or padding setting.
+
+## Fill of the old rows, measured with the recovered tokenizer
+
+Measured on 2026-12-21 by `scripts/measure_fill.py` on 2,000 FineWeb-Edu documents: positions 1,000 to 2,999 of the old run's stream (`shuffle(seed=42, buffer_size=1000)`, datasets 5.0.1, revision `87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`), saved by `scripts/make_validation_ids.py --fill-sample`. None is one of the 1,000 validation documents. The old run gave each document its own 2,048-token row and cut longer ones, so a row's fill is `min(tokens, 2048) / 2048`.
+
+| Measure | Recovered tokenizer | Earlier audit figure |
+|---|---|---|
+| Mean fill | 39.05% (standard error 0.63 points) | 38.6% (0.6 points) |
+| Documents over 2,048 tokens | 8.95% | 8.5% |
+| Tokens lost to cutting | 20.7% | 23% |
+
+The sample has 2,017,086 tokens (1,009 per document). The earlier figures used a tokenizer trained the same way as the old one, not the old file. Mean fill differs from the earlier figure by 0.45 points, under one standard error; the share over 2,048 tokens is 0.45 points higher and the share of tokens lost 2.3 points lower. `artifacts/padding_example.json` holds 64 rows laid out the old way and 64 packed, as segment lengths.
+
+The old stream is not one file at a time: datasets 5.0.1 deals the shuffled file list into 10 groups and reads them round-robin before the 1,000-document buffer, so the validation documents come from the first rows of 10 different files. `artifacts/validation_ids.json` records the file order and each document's file.
