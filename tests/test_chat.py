@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from tokenizers import CompiledTokenizer, Tokenizer
 
-from packedlm.chat import Message, encode_conversation, format_prompt
+from packedlm.chat import Message, encode_conversation, encode_conversations, format_prompt
 
 ROOT = Path(__file__).resolve().parent.parent
 END_ID = 1  # [PAD]
@@ -67,3 +67,17 @@ def test_conversation_with_no_assistant_turn_has_no_targets(tok: CompiledTokeniz
 
 def test_format_prompt_opens_the_assistant_turn():
     assert format_prompt("What?") == "<|user|>\nWhat?\n<|assistant|>\n"
+
+
+def test_batch_encoding_equals_encoding_each_conversation_alone(tok: CompiledTokenizer):
+    fixture = json.loads((ROOT / "tests" / "fixtures" / "old_chat.json").read_text(encoding="utf-8"))
+    conversations: list[list[Message]] = [
+        fixture["messages"],
+        [{"role": "user", "content": "Only a question."}],
+        [],
+        [{"role": "assistant", "content": "x"}, {"role": "user", "content": "caf\u00e9"}],
+    ]
+
+    batch = encode_conversations(tok, conversations, END_ID)
+
+    assert batch == [encode_conversation(tok, messages, END_ID) for messages in conversations]

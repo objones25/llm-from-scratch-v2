@@ -43,3 +43,25 @@ def encode_conversation(
             ids.append(end_id)
             is_target.append(True)
     return ids, is_target
+
+
+def encode_conversations(
+    tok: CompiledTokenizer, conversations: Sequence[Sequence[Message]], end_id: int
+) -> list[tuple[list[int], list[bool]]]:
+    """``encode_conversation`` for many conversations, with all their turns tokenized in one parallel call."""
+    texts = [_format_turn(m["role"], m["content"]) for messages in conversations for m in messages]
+    turns = iter(tok.encode_batch(texts))
+    encoded: list[tuple[list[int], list[bool]]] = []
+    for messages in conversations:
+        ids: list[int] = []
+        is_target: list[bool] = []
+        for message in messages:
+            turn_ids = next(turns).ids
+            supervised = message["role"] == ASSISTANT
+            ids += turn_ids
+            is_target += [supervised] * len(turn_ids)
+            if supervised:
+                ids.append(end_id)
+                is_target.append(True)
+        encoded.append((ids, is_target))
+    return encoded
