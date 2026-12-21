@@ -60,6 +60,9 @@ class _FileRun:
         with self._path.open("a", encoding="utf-8") as file:
             file.write(json.dumps(metrics) + "\n")
 
+    def alert(self, title: str, text: str, level: str | None = None) -> None:
+        pass
+
     def finish(self, exit_code: int | None = None) -> None:
         pass
 

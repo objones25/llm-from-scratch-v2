@@ -348,6 +348,28 @@ def test_gradient_health_reports_one_norm_per_block_without_before():
     assert all(type(value) is float for value in health.values())
 
 
+def test_gradient_health_undoes_the_clip_scale_to_report_pre_clip_norms():
+    model = _model()
+    for parameter in _block_params(model, 0):
+        parameter.grad = torch.full_like(parameter, 1.0)
+    for parameter in _block_params(model, 1):
+        parameter.grad = torch.full_like(parameter, 2.0)
+    for parameter in _block_params(model, 2):
+        parameter.grad = torch.zeros_like(parameter)
+
+    health = gradient_health(model, None, grad_scale=0.25)
+
+    block_size = sum(p.numel() for p in _block_params(model, 0))
+    assert health["health/block_00/grad_norm"] == pytest.approx(4 * math.sqrt(block_size))
+    assert health["health/block_01/grad_norm"] == pytest.approx(8 * math.sqrt(block_size))
+
+
+@pytest.mark.parametrize("scale", [0.0, -0.5, 1.5])
+def test_gradient_health_rejects_a_scale_that_is_not_a_clip_coefficient(scale):
+    with pytest.raises(CheckFailed, match="grad_scale"):
+        gradient_health(_model(), None, grad_scale=scale)
+
+
 def test_update_to_weight_is_the_relative_size_of_the_step():
     model = _model()
     for parameter in model.parameters():

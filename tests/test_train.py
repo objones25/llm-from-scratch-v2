@@ -111,12 +111,16 @@ class FakeRun:
         self.id, self.name, self.url = run_id, "fake", None
         self.logged: list[dict[str, float]] = []
         self.finished: list[int | None] = []
+        self.alerts: list[tuple[str, str]] = []
 
     def define_metric(self, *args: Any, **kwargs: Any) -> None:
         pass
 
     def log(self, metrics: dict[str, float]) -> None:
         self.logged.append(dict(metrics))
+
+    def alert(self, title: str, text: str, level: str | None = None) -> None:  # noqa: ARG002 -- the real signature
+        self.alerts.append((title, text))
 
     def finish(self, exit_code: int | None = None) -> None:
         self.finished.append(exit_code)
@@ -163,6 +167,17 @@ def _poison(model: Transformer) -> None:
 
 def _kill(_model: Transformer) -> None:
     raise _Killed
+
+
+def _make_close_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_Prefetcher.close stops its thread as usual, then reports that the thread would not stop."""
+    real_close = _Prefetcher.close
+
+    def failing_close(self: _Prefetcher) -> None:
+        real_close(self)
+        raise CheckFailed("thread stuck")
+
+    monkeypatch.setattr(_Prefetcher, "close", failing_close)
 
 
 def _batch_step_failing_at(fail_at: int) -> Any:
@@ -762,3 +777,181 @@ def test_a_low_throughput_warning_is_given_once_while_it_stays_low(inputs, tmp_p
         train(CFG, MODEL, _paths(inputs, tmp_path), options=options)
 
     assert sum("below 70%" in r.getMessage() for r in caplog.records) == 1
+
+
+# --- review fixes: alerts, pre-clip norms, spend across resumes, forced best saves, exits -----------------------
+
+
+def test_low_throughput_sends_one_alert_however_many_steps_stay_low(inputs, tmp_path, wandb_runs):
+    options = dataclasses.replace(OPTIONS, throughput_baseline=1e12)
+
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=options)
+
+    alerts = wandb_runs[0][1].alerts
+    assert [title for title, _ in alerts] == ["Throughput below 70% of the baseline"]
+
+
+def test_an_attention_logit_past_1000_sets_the_metric_and_sends_one_alert(inputs, tmp_path, wandb_runs, monkeypatch):
+    monkeypatch.setattr(
+        train_module, "block_health", lambda _model, _probe: {"health/block_00/max_attention_logit": 1500.0}
+    )
+
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    run = wandb_runs[0][1]
+    assert [m["alert/attention_logit"] for m in run.logged if "alert/attention_logit" in m] == pytest.approx([1.0, 1.0])
+    assert [title for title, _ in run.alerts] == ["Attention logit past 1000"]
+
+
+def test_a_healthy_attention_logit_logs_a_zero_and_sends_no_alert(inputs, tmp_path, wandb_runs):
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    run = wandb_runs[0][1]
+    assert [m["alert/attention_logit"] for m in run.logged if "alert/attention_logit" in m] == pytest.approx([0.0, 0.0])
+    assert run.alerts == []
+
+
+def test_a_non_finite_stop_sends_an_alert_before_the_error_propagates(inputs, tmp_path, wandb_runs, monkeypatch):
+    _hook_training_step(monkeypatch, 2, before=_poison)
+
+    with pytest.raises(FloatingPointError):
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    run = wandb_runs[0][1]
+    assert [title for title, _ in run.alerts] == ["Training stopped: non-finite value"]
+    assert run.finished == [1]
+
+
+def test_a_failing_alert_does_not_stop_training(inputs, tmp_path, wandb_runs, monkeypatch):
+    def refuse(self: FakeRun, title: str, text: str, level: str | None = None) -> None:
+        raise wandb.errors.CommError("down")
+
+    monkeypatch.setattr(FakeRun, "alert", refuse)
+
+    state = train(CFG, MODEL, _paths(inputs, tmp_path), options=dataclasses.replace(OPTIONS, throughput_baseline=1e12))
+
+    assert state.step == 6
+
+
+def test_block_grad_norms_are_pre_clip_and_combine_to_the_logged_grad_norm(inputs, tmp_path, wandb_runs, monkeypatch):
+    seen: list[float] = []
+    real = train_module.gradient_health
+
+    def checking(model: Transformer, before: Any, **kwargs: Any) -> dict[str, float]:
+        health = real(model, before, **kwargs)
+        scale = kwargs["grad_scale"]
+        outside = [p.grad for name, p in model.named_parameters() if not name.startswith("blocks.")]
+        outside_sq = sum(float(g.double().pow(2).sum()) for g in outside if g is not None) / scale**2
+        blocks_sq = sum(v**2 for k, v in health.items() if k.endswith("/grad_norm"))
+        seen.extend([(blocks_sq + outside_sq) ** 0.5, scale])
+        return health
+
+    monkeypatch.setattr(train_module, "gradient_health", checking)
+    clipped = dataclasses.replace(CFG, grad_clip_norm=1e-3)
+
+    train(clipped, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    logged = {int(m["step"]): m["train/grad_norm"] for m in wandb_runs[0][1].logged if "train/grad_norm" in m}
+    combined_3, scale_3, combined_6, scale_6 = seen
+    assert scale_3 < 1.0
+    assert combined_3 == pytest.approx(logged[3], rel=1e-4)
+    assert combined_6 == pytest.approx(logged[6], rel=1e-4)
+    assert scale_6 == pytest.approx(1e-3 / (logged[6] + 1e-6), rel=1e-4)
+
+
+def test_an_unclipped_step_reports_block_norms_unscaled(inputs, tmp_path, wandb_runs, monkeypatch):
+    scales: list[float] = []
+    real = train_module.gradient_health
+
+    def recording(model: Transformer, before: Any, **kwargs: Any) -> dict[str, float]:
+        scales.append(kwargs["grad_scale"])
+        return real(model, before, **kwargs)
+
+    monkeypatch.setattr(train_module, "gradient_health", recording)
+    loose = dataclasses.replace(CFG, grad_clip_norm=1e9)
+
+    train(loose, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    assert scales == pytest.approx([1.0, 1.0])
+
+
+class _CountingClock:
+    """perf_counter that moves one second per call, so wall time is the number of calls."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def perf_counter(self) -> float:
+        self.now += 1.0
+        return self.now
+
+
+def test_spend_continues_across_a_resume(inputs, tmp_path, wandb_runs, monkeypatch):
+    monkeypatch.setattr(train_module, "time", _CountingClock())
+    paths = _paths(inputs, tmp_path)
+    options = dataclasses.replace(OPTIONS, dollars_per_hour=3600.0)  # one dollar per second
+
+    first = train(CFG, MODEL, paths, stop_after_step=3, options=options)
+    train(CFG, MODEL, paths, options=options)
+
+    spent_before = [m["train/spend_usd"] for m in wandb_runs[0][1].logged if "train/spend_usd" in m]
+    spent_after = [m["train/spend_usd"] for m in wandb_runs[1][1].logged if "train/spend_usd" in m]
+    assert first.wall_seconds > spent_before[-1]  # saved after the last logged step
+    assert spent_after[0] > first.wall_seconds
+    assert spent_after == sorted(spent_after)
+
+
+def test_an_improvement_between_checkpoints_still_gets_a_best_checkpoint(inputs, tmp_path, wandb_runs, monkeypatch):
+    losses = iter([1.0, 2.0])  # step 3 improves, step 6 is worse
+    monkeypatch.setattr(train_module, "packed_loss", lambda *_args, **_kwargs: next(losses))
+    options = dataclasses.replace(OPTIONS, checkpoint_every=100)
+
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=options)
+
+    assert _pointer(tmp_path / "run", "best")["step"] == 3
+    assert _pointer(tmp_path / "run", "latest")["step"] == 6
+
+
+def test_a_failing_loader_close_does_not_hide_the_error_that_stopped_the_run(
+    inputs, tmp_path, wandb_runs, monkeypatch, caplog
+):
+    _hook_training_step(monkeypatch, 2, before=_poison)
+    _make_close_fail(monkeypatch)
+
+    with caplog.at_level(logging.ERROR), pytest.raises(FloatingPointError, match="not finite"):
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    assert any("could not close the loader" in r.getMessage() for r in caplog.records)
+
+
+def test_a_failing_loader_close_on_the_normal_path_is_raised(inputs, tmp_path, wandb_runs, monkeypatch):
+    _make_close_fail(monkeypatch)
+
+    with pytest.raises(CheckFailed, match="thread stuck"):
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+
+def test_a_non_finite_stop_writes_one_traceback_to_the_log(inputs, tmp_path, wandb_runs, monkeypatch, caplog):
+    _hook_training_step(monkeypatch, 2, before=_poison)
+    monkeypatch.setattr(train_module, "configure", lambda **_: {})
+    monkeypatch.setattr(train_module, "_config_for", lambda *_: CFG)
+    monkeypatch.setattr(train_module, "MODEL_479M", MODEL)
+    monkeypatch.setattr(train_module, "RunOptions", lambda **kwargs: dataclasses.replace(OPTIONS, **kwargs))
+    paths = _paths(inputs, tmp_path)
+
+    with caplog.at_level(logging.ERROR):
+        code = train_module.main(
+            [
+                "pretrain",
+                "--data",
+                str(paths.data),
+                "--checkpoints",
+                str(paths.checkpoints),
+                "--validation",
+                str(paths.validation),
+            ]
+        )
+
+    assert code == 1
+    with_traceback = [r for r in caplog.records if r.exc_info and r.name == "packedlm.train"]
+    assert len(with_traceback) == 1

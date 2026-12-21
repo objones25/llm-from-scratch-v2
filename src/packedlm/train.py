@@ -38,7 +38,7 @@ from torch import Tensor
 from packedlm.batches import IGNORE_INDEX, BatchPlan
 from packedlm.chat import format_prompt
 from packedlm.checkpoint import CheckpointStore, TrainState
-from packedlm.checks import bounded, expect, require
+from packedlm.checks import CheckFailed, bounded, expect, require
 from packedlm.config import MODEL_479M, ModelConfig, config_hash
 from packedlm.convert import export_weights, load_weights
 from packedlm.evaluate import old_protocol_loss, packed_loss
@@ -64,6 +64,7 @@ PREFETCH_DEPTH = 2
 THROUGHPUT_ALERT_SHARE = 0.7
 THROUGHPUT_WARMUP_STEPS = 3  # the first steps after a start include compilation and cold caches
 ATTENTION_LOGIT_ALERT = 1000.0
+CLIP_EPSILON = 1e-6  # the constant torch's clip_grad_norm_ adds to the norm
 N_PROGRESS_PROMPTS = 8
 LOADER_POLL_S = 1.0
 LOADER_WAIT_S_MAX = 600  # polls of LOADER_POLL_S: a batch is a few memory-mapped reads, ten minutes means stuck
@@ -303,10 +304,12 @@ class _Trainer:
         )
         if saved is None:
             self.step, self.best_val_loss, self.run_id = 0, math.inf, uuid.uuid4().hex[:8]
+            self.prior_wall_s = 0.0
             if paths.init is not None:
                 self._load_initial_weights(paths.init)
         else:
             self.step, self.best_val_loss, self.run_id = saved.step, saved.best_val_loss, saved.wandb_run_id
+            self.prior_wall_s = saved.wall_seconds
             logger.info("resumed at step %d with W&B run %s", self.step, self.run_id)
         _trim_samples(paths.checkpoints / SAMPLES_NAME, self.step)
 
@@ -316,6 +319,7 @@ class _Trainer:
         self.final_val_loss: float | None = None
         self.last_saved_step = self.step if saved is not None else -1
         self.low_throughput = False
+        self.alerts_sent: set[str] = set()
         self.first_step = self.step
         self.started_s = time.perf_counter()
 
@@ -365,6 +369,14 @@ class _Trainer:
     def _loop(self, end: int, stop: threading.Event) -> None:
         loader = _Prefetcher(self.plan, self.step, end, self.end_id)
         try:
+            self._run_steps(end, stop, loader)
+        except BaseException:
+            _close_after_error(loader)
+            raise
+        loader.close()
+
+    def _run_steps(self, end: int, stop: threading.Event, loader: _Prefetcher) -> None:
+        try:
             for index in bounded(range(self.step, end), self.cfg.steps, "training steps"):
                 self._train_step(index, loader)
                 completed = index + 1
@@ -376,9 +388,8 @@ class _Trainer:
                     break
         except FloatingPointError:
             logger.exception("stopping at step %d: a non-finite loss or gradient", self.step + 1)
+            self._alert("non_finite", "Training stopped: non-finite value", f"step {self.step + 1}", "ERROR")
             raise
-        finally:
-            loader.close()
 
     def _train_step(self, index: int, loader: _Prefetcher) -> None:
         started_s = time.perf_counter()
@@ -413,11 +424,13 @@ class _Trainer:
         if self.device.type == "cuda":
             metrics["train/gpu_peak_mem_gb"] = torch.cuda.max_memory_allocated() / 1e9
         if self.options.dollars_per_hour is not None:
-            metrics["train/spend_usd"] = self.options.dollars_per_hour * (time.perf_counter() - self.started_s) / 3600
+            metrics["train/spend_usd"] = self.options.dollars_per_hour * self._wall_s() / 3600
         self._log(metrics)
         self._check_throughput(completed, tokens_per_s)
         if before is not None:
-            self._log_health(completed, before)
+            # clip_grad_norm_ multiplied the gradients by this; undo it so block norms are the pre-clip ones
+            clip_scale = min(1.0, self.cfg.grad_clip_norm / (result.grad_norm + CLIP_EPSILON))
+            self._log_health(completed, before, clip_scale)
 
     def _autocast(self) -> AbstractContextManager[Any]:
         if self.device.type == "cuda":
@@ -439,20 +452,34 @@ class _Trainer:
                 completed,
                 baseline,
             )
+            self._alert("low_throughput", "Throughput below 70% of the baseline", f"step {completed}", "WARN")
         elif event == "recovered":
             logger.info("throughput is back above 70%% of the baseline at step %d", completed)
         self.low_throughput = low
         self._log({"step": float(completed), "alert/low_throughput": float(low)})
 
-    def _log_health(self, completed: int, before: dict[str, Tensor]) -> None:
+    def _log_health(self, completed: int, before: dict[str, Tensor], clip_scale: float) -> None:
         health = block_health(self.model, self.probe_ids)
-        health.update(gradient_health(self.model, before))
-        self._log({"step": float(completed), **health})
-        for key, value in health.items():
-            if key.endswith("max_attention_logit") and value > ATTENTION_LOGIT_ALERT:
-                logger.warning(
-                    "attention logit %.0f at step %d passes %.0f (%s)", value, completed, ATTENTION_LOGIT_ALERT, key
-                )
+        health.update(gradient_health(self.model, before, grad_scale=clip_scale))
+        high = {
+            key: value
+            for key, value in health.items()
+            if key.endswith("max_attention_logit") and value > ATTENTION_LOGIT_ALERT
+        }
+        self._log({"step": float(completed), **health, "alert/attention_logit": float(bool(high))})
+        for key, value in high.items():
+            logger.warning(
+                "attention logit %.0f at step %d passes %.0f (%s)", value, completed, ATTENTION_LOGIT_ALERT, key
+            )
+        if high:
+            self._alert("attention_logit", "Attention logit past 1000", f"step {completed}: {high}", "WARN")
+
+    def _alert(self, kind: str, title: str, text: str, level: str) -> None:
+        """One W&B alert per kind per process; the metrics keep the full history."""
+        if kind in self.alerts_sent:
+            return
+        self.alerts_sent.add(kind)
+        expect(self.sink, "an alert was sent before the run started").alert(title, text, level=level)
 
     def _after_step(self, completed: int, *, last: bool) -> None:
         """Validation, samples and the checkpoint, in this order: a checkpoint never names a step whose
@@ -469,7 +496,7 @@ class _Trainer:
                 self.final_val_loss = loss
         if completed % o.sample_every == 0:
             self._sample(completed)
-        if completed % o.checkpoint_every == 0 or last:
+        if completed % o.checkpoint_every == 0 or last or improved:
             self._save(is_best=improved)
 
     def _validate(self, completed: int) -> float:
@@ -522,7 +549,12 @@ class _Trainer:
             config_hash=self.config_hash,
             data_digest=self.data_digest,
             wandb_run_id=self.run_id,
+            wall_seconds=self._wall_s(),
         )
+
+    def _wall_s(self) -> float:
+        """Seconds this run has trained, over all its starts."""
+        return self.prior_wall_s + time.perf_counter() - self.started_s
 
     def _log(self, metrics: dict[str, float]) -> None:
         expect(self.sink, "metrics were logged before the run started").log(metrics)
@@ -557,6 +589,14 @@ def _throughput_event(was_low: bool, low: bool) -> str | None:
     if was_low and not low:
         return "recovered"
     return None
+
+
+def _close_after_error(loader: _Prefetcher) -> None:
+    """Stop the loader while another error is propagating; a failure to stop it must not replace that error."""
+    try:
+        loader.close()
+    except CheckFailed:
+        logger.exception("could not close the loader thread while handling another error")
 
 
 def _block_weights(model: Transformer) -> dict[str, Tensor]:
@@ -642,7 +682,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             _config_for(args.stage, args.data), MODEL_479M, paths, stop_after_step=args.stop_after_step, options=options
         )
     except FloatingPointError:
-        logger.exception("training stopped: non-finite value")
+        logger.error(  # obs: allow LOG006 (the traceback was logged where it was raised, in _run_steps)
+            "training stopped: non-finite value; the traceback is in the log above"
+        )
         return 1
     return 0
 

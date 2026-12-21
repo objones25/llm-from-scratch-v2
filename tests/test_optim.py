@@ -522,3 +522,12 @@ def test_a_passed_target_count_of_zero_is_refused():
 
     with pytest.raises(ValueError, match="no target"):
         training_step(model, make_optimizer(model, STEP_CFG), ids, targets, 0, STEP_CFG, n_targets=0)
+
+
+@pytest.mark.parametrize("count", [-1, ROWS * SEQ + 1])
+def test_a_passed_target_count_outside_the_batch_is_refused(count):
+    ids, targets = make_batch()
+    model = make_model()
+
+    with pytest.raises(CheckFailed, match="n_targets"):
+        training_step(model, make_optimizer(model, STEP_CFG), ids, targets, 0, STEP_CFG, n_targets=count)

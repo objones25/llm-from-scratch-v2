@@ -165,12 +165,17 @@ def _check_before(model: Transformer, before: Mapping[str, Tensor]) -> None:
         )
 
 
-def gradient_health(model: Transformer, before: Mapping[str, Tensor] | None) -> dict[str, float]:
+def gradient_health(
+    model: Transformer, before: Mapping[str, Tensor] | None, *, grad_scale: float = 1.0
+) -> dict[str, float]:
     """Per-block gradient norm; with ``before`` (parameter name -> weights before the step), also the per-block
     update-to-weight ratio ||w_after - w_before|| / ||w_before||, over all of the block's parameters together.
 
     ``before`` must hold every block parameter and no name the model lacks; other parameters may be left out.
+    ``grad_scale`` is the factor gradient clipping multiplied the gradients by (1.0 when it did not clip); the
+    gradient norms are divided by it, so they are the norms from before clipping.
     """
+    require(0 < grad_scale <= 1, f"grad_scale must be in (0, 1], got {grad_scale}")
     if before is not None:
         _check_before(model, before)
     keys: list[str] = []
@@ -180,7 +185,7 @@ def gradient_health(model: Transformer, before: Mapping[str, Tensor] | None) -> 
             named = [(f"blocks.{index}.{name}", p) for name, p in block.named_parameters()]
             for name, parameter in named:
                 require(parameter.grad is not None, f"{name} has no gradient")
-            gathered.append(_norm_of([cast(Tensor, p.grad) for _, p in named]))
+            gathered.append(_norm_of([cast(Tensor, p.grad) for _, p in named]) / grad_scale)
             keys.append(_key(index, "grad_norm"))
             if before is not None:
                 moved = [p.float() - before[name].to(p.device).float() for name, p in named]

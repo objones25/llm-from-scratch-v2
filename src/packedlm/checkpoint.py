@@ -82,6 +82,7 @@ class TrainState:
     config_hash: str
     data_digest: str
     wandb_run_id: str
+    wall_seconds: float = 0.0  # training time of this run so far, across all its starts
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ class CheckpointStore:
         require(not math.isnan(state.best_val_loss), "best_val_loss is NaN")
         require(state.config_hash != "", "config_hash is empty")
         require(state.data_digest != "", "data_digest is empty")
+        require(state.wall_seconds >= 0, f"wall_seconds must not be negative, got {state.wall_seconds}")
         require(state.step > self._step_floor, f"save at step {state.step} does not move past step {self._step_floor}")
         weights = model.state_dict()
         require(

@@ -167,6 +167,7 @@ def training_step(
         n_targets = int((targets != IGNORE_INDEX).sum())  # a device read when targets are on the GPU
     if n_targets == 0:
         raise ValueError("step has no targets: every position is ignored")
+    require(0 < n_targets <= targets.numel(), f"n_targets {n_targets} is outside 1..{targets.numel()}")
 
     optimizer.zero_grad(set_to_none=True)
     total = torch.zeros((), dtype=torch.float32, device=ids.device)

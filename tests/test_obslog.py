@@ -610,3 +610,38 @@ def test_a_bug_in_the_caller_is_not_hidden_by_the_metric_sink():
 
     with pytest.raises(TypeError, match="keys must be strings"):
         sink.log({"loss": 1.0})
+
+
+class _AlertRun:
+    def __init__(self, failures: list[BaseException]) -> None:
+        self._failures = failures
+        self.alerts: list[tuple[str, str, str]] = []
+
+    def alert(self, title: str, text: str, level: str) -> None:
+        if self._failures:
+            raise self._failures.pop(0)
+        self.alerts.append((title, text, level))
+
+
+def test_an_alert_is_sent_with_its_level_and_a_wandb_failure_does_not_stop_the_caller(caplog):
+    from packedlm.obslog.wandb_run import MetricSink
+
+    run = _AlertRun([wandb.errors.CommError("reset"), OSError("disk full")])
+    sink = MetricSink(run)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            sink.alert("low throughput", "step 9", level="WARN")
+
+    assert run.alerts == [("low throughput", "step 9", "WARN")]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 2
+    assert "CommError" in warnings[0]
+    assert "OSError" in warnings[1]
+
+
+def test_a_bug_in_an_alert_call_is_not_hidden():
+    from packedlm.obslog.wandb_run import MetricSink
+
+    with pytest.raises(TypeError, match="bad level"):
+        MetricSink(_AlertRun([TypeError("bad level")])).alert("t", "x", level="WARN")

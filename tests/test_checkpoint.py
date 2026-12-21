@@ -634,6 +634,7 @@ def test_resuming_from_the_older_file_lets_the_run_save_the_same_steps_again(tmp
         TrainState(step=1, best_val_loss=float("nan"), config_hash="c", data_digest="d", wandb_run_id="r"),
         TrainState(step=1, best_val_loss=1.0, config_hash="", data_digest="d", wandb_run_id="r"),
         TrainState(step=1, best_val_loss=1.0, config_hash="c", data_digest="", wandb_run_id="r"),
+        TrainState(step=1, best_val_loss=1.0, config_hash="c", data_digest="d", wandb_run_id="r", wall_seconds=-1.0),
     ],
 )
 def test_save_rejects_an_invalid_train_state(tmp_path, state):
@@ -643,6 +644,19 @@ def test_save_rejects_an_invalid_train_state(tmp_path, state):
         CheckpointStore(tmp_path).save(state, model, optimizer, is_best=True)
 
     assert list(tmp_path.iterdir()) == []
+
+
+def test_wall_seconds_survive_a_save_and_load(tmp_path):
+    model, optimizer = make_training()
+    state = TrainState(
+        step=1, best_val_loss=1.0, config_hash=CONFIG, data_digest=DATA, wandb_run_id="run-1", wall_seconds=123.5
+    )
+    CheckpointStore(tmp_path).save(state, model, optimizer, is_best=False)
+
+    loaded, _, _ = load_fresh(CheckpointStore(tmp_path))
+
+    assert loaded is not None
+    assert loaded.wall_seconds == pytest.approx(123.5)
 
 
 # --- CUDA RNG wiring, with fakes: the real CUDA path needs a GPU ---

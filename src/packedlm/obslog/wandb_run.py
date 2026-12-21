@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -288,16 +288,24 @@ class MetricSink:
         self._warned: set[tuple[str, str]] = set()
 
     def log(self, metrics: Mapping[str, float]) -> None:
+        self._guarded("logging", lambda: self._run.log(dict(metrics)))
+
+    def alert(self, title: str, text: str, *, level: str = "WARN") -> None:
+        """Send a W&B alert (``level`` is INFO, WARN or ERROR); failures are handled as for ``log``."""
+        self._guarded("alerting", lambda: self._run.alert(title=title, text=text, level=level))
+
+    def _guarded(self, action: str, call: Callable[[], None]) -> None:
         from wandb.errors import Error
 
         try:
-            self._run.log(dict(metrics))
+            call()
         except (Error, OSError) as error:
             kind = type(error).__name__
             if (kind, str(error)) not in self._warned:
                 self._warned.add((kind, str(error)))
                 logger.warning(
-                    "W&B logging failed with %s; training continues and repeats of this failure are not logged",
+                    "W&B %s failed with %s; training continues and repeats of this failure are not logged",
+                    action,
                     kind,
                     exc_info=True,
                 )
