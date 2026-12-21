@@ -78,7 +78,7 @@ class Manifest:
             raise ShardError(f"unreadable manifest: {error}") from error
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as file:
         while chunk := file.read(HASH_CHUNK_BYTES):
@@ -329,7 +329,7 @@ class ShardWriter:
             raise ShardError(f"sealed shard file {name} is missing")
         if path.stat().st_size != n_items * dtype.itemsize:
             raise ShardError(f"{name} has size {path.stat().st_size}, expected {n_items * dtype.itemsize}")
-        if _sha256_file(path) != sha256:
+        if sha256_file(path) != sha256:
             raise ShardError(f"{name} does not match its SHA-256 in the saved state")
 
     def _sealed_tail(self, count: int) -> tuple[NDArray[np.uint16], NDArray[np.bool_]]:
@@ -413,7 +413,7 @@ class TokenStore:
         expected_size = n_items * dtype.itemsize
         if path.stat().st_size != expected_size:
             raise ShardError(f"{path.name} has size {path.stat().st_size}, expected {expected_size}")
-        if verify_hashes and _sha256_file(path) != sha256:
+        if verify_hashes and sha256_file(path) != sha256:
             raise ShardError(f"{path.name} does not match its SHA-256 in the manifest")
 
     def _map(self, name: str, dtype: np.dtype[np.generic], n_items: int) -> np.memmap[tuple[int], np.dtype[np.generic]]:
