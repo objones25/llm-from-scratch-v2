@@ -80,7 +80,7 @@ source = ["src", "*/site-packages"]
 [tool.ruff]
 target-version = "py313"
 line-length = 120
-# The four skill scripts are third-party copies kept byte-identical to the skill; they are not
+# The skill scripts are third-party copies kept byte-identical to the skill; they are not
 # formatted or linted here so a skill update can be diffed against them.
 extend-exclude = [
     "mutants",
@@ -88,6 +88,7 @@ extend-exclude = [
     "scripts/audit_negative_space.py",
     "scripts/diff_guard.py",
     "scripts/mutate_check.py",
+    "scripts/audit_observability.py",
 ]
 
 [tool.ruff.lint]
