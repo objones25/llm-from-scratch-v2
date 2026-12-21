@@ -114,7 +114,9 @@ def _read_pointer(path: Path) -> _Pointer | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        logger.error("pointer %s is unreadable: %s", path.name, error)
+        logger.error(  # obs: allow LOG006 (expected OSError or ValueError; the message carries its text)
+            "pointer %s is unreadable: %s", path.name, error
+        )
         return None
     problem = _pointer_problem(raw)
     if problem is not None:
@@ -254,7 +256,7 @@ class CheckpointStore:
                 return sha256_file(temporary)
             except OSError as error:
                 last_error = error
-                logger.warning(
+                logger.warning(  # obs: allow LOG006 (expected OSError, retried; the last one is chained on the final raise)
                     "writing %s failed on attempt %d of %d: %s", temporary.name, attempt + 1, MAX_ATTEMPTS, error
                 )
                 temporary.unlink(missing_ok=True)
@@ -269,7 +271,9 @@ class CheckpointStore:
             try:
                 matches = sha256_file(path) == pointer.sha256
             except OSError as error:
-                logger.error("checkpoint %s cannot be read: %s", pointer.file, error)
+                logger.error(  # obs: allow LOG006 (expected OSError; the message carries its text)
+                    "checkpoint %s cannot be read: %s", pointer.file, error
+                )
                 continue
             if matches:
                 return pointer

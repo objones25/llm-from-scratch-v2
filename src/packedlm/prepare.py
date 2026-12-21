@@ -668,7 +668,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(argv)
     except PrepareError as error:
-        logger.error("%s", error)
+        logger.error(  # obs: allow LOG006 (PrepareError is typed and expected; its message is the explanation)
+            "%s", error
+        )
         return 1
 
 
@@ -752,16 +754,17 @@ def cli(argv: Sequence[str] | None = None) -> int:
     """
     try:
         code = main(argv)
-    except SystemExit as stop:
+    except SystemExit as stop:  # obs: allow LOG007 (reported on stderr by _exit_code and returned as the code)
         code = _exit_code(stop.code)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # obs: allow LOG007 (reported on stderr as "interrupted", code 130)
         sys.stderr.write("interrupted\n")
         code = 130
     except BaseException:
         traceback.print_exc()
         code = 1
     finally:
-        for handler in logging.getLogger().handlers:
+        root = logging.getLogger()  # obs: allow LOG003 (flushing the root handlers is the point)
+        for handler in root.handlers:
             handler.flush()
         sys.stdout.flush()
         sys.stderr.flush()
