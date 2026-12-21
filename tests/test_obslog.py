@@ -566,7 +566,7 @@ def test_wandb_failure_midway_does_not_stop_the_caller(caplog):
     run = _FlakyRun(
         [
             wandb.errors.CommError("reset"),
-            wandb.errors.CommError("reset again"),
+            wandb.errors.CommError("reset"),
             OSError("disk full"),
             wandb.errors.UsageError("Run (r1) is finished. The call to `log` will be ignored."),
         ]
@@ -586,6 +586,21 @@ def test_wandb_failure_midway_does_not_stop_the_caller(caplog):
     assert "CommError" in warnings[0]
     assert "OSError" in warnings[1]
     assert "UsageError" in warnings[2]
+
+
+def test_a_second_different_failure_of_the_same_type_is_still_reported(caplog):
+    from packedlm.obslog.wandb_run import MetricSink
+
+    first, second = "Run (r1) is finished", "Run (r2) is finished"
+    run = _FlakyRun([wandb.errors.UsageError(first), wandb.errors.UsageError(first), wandb.errors.UsageError(second)])
+    sink = MetricSink(run)
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(3):
+            sink.log({"loss": 1.0})
+
+    messages = [r.exc_info[1].args[0] for r in caplog.records if r.levelno >= logging.WARNING and r.exc_info]
+    assert messages == [first, second]
 
 
 def test_a_bug_in_the_caller_is_not_hidden_by_the_metric_sink():

@@ -25,6 +25,8 @@ class FakeRun:
         self.finished: list[int | None] = []
         self.metrics: list[tuple[str, dict[str, Any]]] = []
         self.artifacts: list[tuple[Any, list[str] | None]] = []
+        self.finish_error: Exception | None = None
+        self.artifact_error: Exception | None = None
 
     def define_metric(self, name: str, **kwargs: Any) -> None:
         if kwargs.get("summary") == "best":
@@ -33,8 +35,12 @@ class FakeRun:
 
     def finish(self, exit_code: int | None = None) -> None:
         self.finished.append(exit_code)
+        if self.finish_error is not None:
+            raise self.finish_error
 
     def log_artifact(self, artifact: Any, aliases: list[str] | None = None) -> Any:
+        if self.artifact_error is not None:
+            raise self.artifact_error
         self.artifacts.append((artifact, aliases))
         return artifact
 
@@ -182,6 +188,71 @@ def test_log_checkpoint_sends_the_file_metadata_and_aliases(tmp_path):
     assert dict(artifact.metadata) == {"epoch": 3}
     assert (artifact.name, artifact.type) == ("m", "model")
     assert list(artifact.manifest.entries) == ["model.bin"]
+
+
+@pytest.mark.parametrize("error", [wandb.errors.CommError("upload failed"), OSError("disk full")], ids=["wandb", "os"])
+def test_a_failed_artifact_upload_warns_and_does_not_raise(tmp_path, caplog, error):
+    checkpoint = tmp_path / "model.bin"
+    checkpoint.write_bytes(b"weights")
+    run = FakeRun()
+    run.artifact_error = error
+
+    with caplog.at_level(logging.WARNING):
+        logged = wandb_run.log_checkpoint(run, checkpoint)
+
+    assert logged is None
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert warnings[0].exc_info[1] is error
+
+
+def test_a_programming_error_during_an_artifact_upload_is_raised(tmp_path):
+    checkpoint = tmp_path / "model.bin"
+    checkpoint.write_bytes(b"weights")
+    run = FakeRun()
+    run.artifact_error = TypeError("aliases must be a list")
+
+    with pytest.raises(TypeError, match="aliases must be a list"):
+        wandb_run.log_checkpoint(run, checkpoint)
+
+
+@pytest.mark.parametrize("error", [wandb.errors.CommError("finish failed"), OSError("disk full")], ids=["wandb", "os"])
+def test_a_failing_finish_after_success_warns_and_does_not_raise(init_calls, caplog, error):
+    _, run = init_calls
+    run.finish_error = error
+
+    with caplog.at_level(logging.WARNING), start():
+        pass
+
+    assert run.finished == [None]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert warnings[0].exc_info is not None
+    assert warnings[0].exc_info[1] is error
+
+
+def test_a_failing_finish_on_the_error_path_leaves_the_training_exception_in_charge(init_calls, caplog):
+    _, run = init_calls
+    run.finish_error = wandb.errors.CommError("finish failed")
+
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(FloatingPointError, match="loss is nan at step 41"),
+        start(),
+    ):
+        raise FloatingPointError("loss is nan at step 41")
+
+    assert run.finished == [1]
+    assert "finish failed" in caplog.text or "CommError" in caplog.text
+
+
+def test_a_programming_error_in_finish_is_raised(init_calls):
+    _, run = init_calls
+    run.finish_error = TypeError("exit_code must be an int")
+
+    with pytest.raises(TypeError, match="exit_code must be an int"), start():
+        pass
 
 
 def test_log_checkpoint_accepts_a_directory(tmp_path):

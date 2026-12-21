@@ -76,6 +76,21 @@ def test_hooks_are_removed_when_the_forward_raises():
     assert model.training
 
 
+def test_the_probe_forward_runs_without_gradients_even_when_the_caller_has_them_on():
+    model = _model()
+    seen: list[tuple[bool, bool]] = []
+
+    def record(_module: torch.nn.Module, _args: tuple[torch.Tensor, ...], output: torch.Tensor) -> None:
+        seen.append((torch.is_grad_enabled(), output.requires_grad))
+
+    model.blocks[0].register_forward_hook(record)
+
+    with torch.enable_grad():
+        block_health(model, _ids())
+
+    assert seen == [(False, False)]
+
+
 def test_a_torch_compile_wrapper_is_rejected():
     class Wrapper(torch.nn.Module):
         def __init__(self, inner: torch.nn.Module) -> None:
@@ -172,6 +187,22 @@ def test_attention_logit_is_computed_in_float32_under_bf16_autocast():
     scores = (rotate(q) @ rotate(k).transpose(-1, -2)) / math.sqrt(head_dim)
     scores = scores.masked_fill(~torch.ones(t, t, dtype=torch.bool).tril(), -math.inf)
     assert health["health/block_00/max_attention_logit"] == pytest.approx(float(scores.max()), rel=1e-5)
+
+
+def test_max_attention_logit_counts_a_position_attending_to_itself():
+    # q_proj and k_proj are the identity and the embeddings are x0 = (1, 1, 1, 1), x1 = (1, 1, 1, -1), both with
+    # root-mean-square 1. RoPE keeps vector lengths, so the diagonal scores are |x|^2 / sqrt(4) / sqrt(4) = 4 / 2 = 2.
+    # The off-diagonal score s10 = q1 . k0 / 2 is smaller, so the largest score, 2.0, sits on the diagonal.
+    config = ModelConfig(vocab_size=2, d_model=4, n_layers=1, n_heads=1, n_kv_heads=1, d_ff=4, rope_theta=10000.0)
+    model = _model(config)
+    with torch.no_grad():
+        model.token_emb.weight.copy_(torch.tensor([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, -1.0]]))
+        model.blocks[0].attn.q_proj.weight.copy_(torch.eye(4))
+        model.blocks[0].attn.k_proj.weight.copy_(torch.eye(4))
+
+    health = block_health(model, torch.tensor([[0, 1]]))
+
+    assert health["health/block_00/max_attention_logit"] == pytest.approx(2.0, abs=1e-5)
 
 
 def test_zeroed_block_has_cosine_one():

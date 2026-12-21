@@ -201,11 +201,21 @@ def start_run(
             # finish(exit_code=1) is what marks the run failed. Logging it here
             # means the training log and the dashboard agree on what happened.
             logger.exception("run %s failed", run.id)
-            run.finish(exit_code=1)
+            _finish_without_raising(run, exit_code=1)
             raise
         else:
-            run.finish()
+            _finish_without_raising(run, exit_code=None)
             logger.info("wandb run %s finished", run.id)
+
+
+def _finish_without_raising(run: Any, *, exit_code: int | None) -> None:
+    """Close the run; a W&B or OS failure is logged, so it cannot replace the training exception or end a run."""
+    from wandb.errors import Error
+
+    try:
+        run.finish(exit_code=exit_code)
+    except (Error, OSError):
+        logger.warning("W&B could not finish run %s; training outcome is unchanged", run.id, exc_info=True)
 
 
 def log_checkpoint(
@@ -216,7 +226,7 @@ def log_checkpoint(
     metadata: Mapping[str, Any] | None = None,
     aliases: list[str] | None = None,
     artifact_type: str = "model",
-) -> Any:
+) -> Any | None:
     """Log a checkpoint file or directory as a versioned artifact.
 
     Prefer this over `run.save(path)`: an artifact is versioned (v0, v1, ...),
@@ -227,16 +237,24 @@ def log_checkpoint(
     Note: reading `artifact.version` or `.aliases` off the returned object
     raises `ArtifactNotLoggedError` until the upload completes -- call
     `artifact.wait()` first, and expect it to stay unavailable in offline mode.
+
+    A wandb error or OSError while building or uploading the artifact is logged as a warning and the function
+    returns None; any other exception is raised.
     """
     import wandb
+    from wandb.errors import Error
 
-    artifact = wandb.Artifact(name=name, type=artifact_type, metadata=dict(metadata or {}))
     target = Path(path)
-    if target.is_dir():
-        artifact.add_dir(str(target))
-    else:
-        artifact.add_file(str(target))
-    logged = run.log_artifact(artifact, aliases=aliases)
+    try:
+        artifact = wandb.Artifact(name=name, type=artifact_type, metadata=dict(metadata or {}))
+        if target.is_dir():
+            artifact.add_dir(str(target))
+        else:
+            artifact.add_file(str(target))
+        logged = run.log_artifact(artifact, aliases=aliases)
+    except (Error, OSError):
+        logger.warning("W&B could not log artifact %s from %s; training continues", name, target, exc_info=True)
+        return None
     logger.info(
         "logged artifact name=%s type=%s aliases=%s from=%s",
         name,
@@ -261,13 +279,13 @@ class MetricSink:
     """Send metrics to a run without letting a W&B failure reach the training loop.
 
     wandb raises its own ``Error`` family (``CommError``, ``UsageError`` for a finished run, ...) and, for the
-    offline files, ``OSError``. Those are logged as a warning, once per exception type, and the next call tries
+    offline files, ``OSError``. Those are logged as a warning, once per distinct (exception type, message), and the next call tries
     again. Anything else (a non-string key, a bug) is raised, because swallowing it would hide a defect.
     """
 
     def __init__(self, run: Any) -> None:
         self._run = run
-        self._warned: set[str] = set()
+        self._warned: set[tuple[str, str]] = set()
 
     def log(self, metrics: Mapping[str, float]) -> None:
         from wandb.errors import Error
@@ -276,11 +294,10 @@ class MetricSink:
             self._run.log(dict(metrics))
         except (Error, OSError) as error:
             kind = type(error).__name__
-            if kind not in self._warned:
-                self._warned.add(kind)
+            if (kind, str(error)) not in self._warned:
+                self._warned.add((kind, str(error)))
                 logger.warning(
-                    "W&B logging failed with %s; training continues and further %s failures are not logged",
-                    kind,
+                    "W&B logging failed with %s; training continues and repeats of this failure are not logged",
                     kind,
                     exc_info=True,
                 )
