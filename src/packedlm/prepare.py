@@ -108,6 +108,7 @@ class Plan:
     shard_tokens: int
     min_tokens: int | None
     exclusion_sha256: str
+    read_order_sha256: str
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ class ValidationDocument:
 class ValidationList:
     revision: str
     file_order: tuple[str, ...]
+    file_groups: tuple[tuple[str, ...], ...]
     documents: tuple[ValidationDocument, ...]
     sha256: str
 
@@ -177,6 +179,7 @@ def load_validation_list(path: Path, expected_documents: int = N_VALIDATION) -> 
         raw = json.loads(path.read_text(encoding="utf-8"))
         documents = tuple(ValidationDocument(d["id"], d["sha256"], d["file"]) for d in raw["documents"])
         file_order = tuple(str(name) for name in raw["file_order"])
+        file_groups = tuple(tuple(str(name) for name in group) for group in raw["file_groups"])
         revision = str(raw["revision"])
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise PrepareError(f"cannot read the validation list {path}: {error}") from error
@@ -184,7 +187,22 @@ def load_validation_list(path: Path, expected_documents: int = N_VALIDATION) -> 
         raise PrepareError(f"validation list has {len(documents)} documents, expected {expected_documents}")
     if len({d.id for d in documents}) != len(documents):
         raise PrepareError("validation list ids repeat")
-    return ValidationList(revision, file_order, documents, _file_sha256(path))
+    return ValidationList(revision, file_order, file_groups, documents, _file_sha256(path))
+
+
+def read_order(file_order: Sequence[str], file_groups: Sequence[Sequence[str]]) -> tuple[str, ...]:
+    """The order ``prepare pretrain`` reads whole files: every group's first file, then every group's second.
+
+    The old run read its groups round-robin from the start, so this reads the files it used first. The groups
+    must be equal in size and, joined in order, equal ``file_order``.
+    """
+    sizes = {len(group) for group in file_groups}
+    if len(sizes) != 1 or 0 in sizes:
+        raise PrepareError(f"the file groups do not divide the file list evenly: sizes {sorted(sizes)}")
+    if tuple(name for group in file_groups for name in group) != tuple(file_order):
+        raise PrepareError("the file groups, joined in order, are not the validation list's file_order")
+    size = sizes.pop()
+    return tuple(file_groups[g][i] for i in range(size) for g in range(len(file_groups)))
 
 
 def exclusion_of(listing: ValidationList) -> Exclusion:
@@ -577,7 +595,7 @@ def _open_parquet(url: str, columns: list[str] | None, skip: int) -> Iterable[di
 def fineweb_source(
     file_order: Sequence[str], revision: str, *, start_file: int = 0
 ) -> Callable[[SourcePosition], Iterator[SourceDocument]]:
-    """Whole files of FineWeb-Edu in ``file_order``, reading from a saved position."""
+    """Whole files of FineWeb-Edu in the given order, reading from a saved position."""
 
     def open_documents(position: SourcePosition) -> Iterator[SourceDocument]:
         require(start_file <= position.file_index <= len(file_order), "position is outside the file list")
@@ -677,18 +695,27 @@ def _run(argv: Sequence[str] | None) -> int:
             n_conversations=N_VALIDATION,
         )
     elif args.stage == "pretrain":
-        plan = Plan(PRETRAIN, FINEWEB_REVISION, tokenizer_sha256, args.shard_tokens, args.min_tokens, listing.sha256)
+        order = read_order(listing.file_order, listing.file_groups)
+        plan = Plan(
+            PRETRAIN,
+            FINEWEB_REVISION,
+            tokenizer_sha256,
+            args.shard_tokens,
+            args.min_tokens,
+            listing.sha256,
+            hashlib.sha256("\n".join(order).encode("utf-8")).hexdigest(),
+        )
         result = build_pretrain(
             args.out,
             plan,
-            fineweb_source(listing.file_order, FINEWEB_REVISION),
+            fineweb_source(order, FINEWEB_REVISION),
             tok,
             exclusion_of(listing),
             vocab_size=vocab,
             end_id=END_ID,
         )
     else:
-        plan = Plan(SFT, SMOLTALK_REVISION, tokenizer_sha256, args.shard_tokens, None, "")
+        plan = Plan(SFT, SMOLTALK_REVISION, tokenizer_sha256, args.shard_tokens, None, "", "")
         result = build_sft(
             args.out,
             plan,

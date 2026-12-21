@@ -44,4 +44,14 @@ Measured on 2026-12-21 by `scripts/measure_fill.py` on 2,000 FineWeb-Edu documen
 
 The sample has 2,017,086 tokens (1,009 per document). The earlier figures used a tokenizer trained the same way as the old one, not the old file. Mean fill differs from the earlier figure by 0.45 points, under one standard error; the share over 2,048 tokens is 0.45 points higher and the share of tokens lost 2.3 points lower. `artifacts/padding_example.json` holds 64 rows laid out the old way and 64 packed, as segment lengths.
 
-The old stream is not one file at a time: datasets 5.0.1 deals the shuffled file list into 10 groups and reads them round-robin before the 1,000-document buffer, so the validation documents come from the first rows of 10 different files. `artifacts/validation_ids.json` records the file order and each document's file.
+The old stream is not one file at a time: datasets 5.0.1 deals the shuffled file list into 10 groups of 14 files and reads the groups round-robin before the 1,000-document buffer, so the validation documents come from the first rows of 10 different files. `artifacts/validation_ids.json` records the groups, the file order and each document's file.
+
+### Overlap between the old run's data and the new run's
+
+The old run read from the start of the first file of each of the 10 groups (by the estimate below it did not reach a second file). `prepare pretrain` reads whole files in this order: the first file of every group in group order, then the second file of every group, and so on. Its first 10 files are therefore exactly the 10 files the old run read, and, on that estimate, every document the old run trained on is in the new run's data, apart from the 1,000 validation documents, which are excluded from both.
+
+Estimates, not measurements:
+
+- The old run used 18,500 x 256 = 4,736,000 documents, one per row, so about 474,000 from each of the 10 files, about two thirds of each file if a file holds about 700,000 documents (100B tokens over 140 files, at 1,009 tokens per document in the fill sample).
+- The new run needs 9.7B tokens, about 13.6 files at about 0.71B tokens each: the 10 files the old run read, then about 4 second files. About 73% of its tokens would come from files the old run also read, including all the documents the old run saw.
+- The new run is not fresh data. It sees every old document again, plus the unread third of those 10 files and about 4 more files. The page and write-up should say so.

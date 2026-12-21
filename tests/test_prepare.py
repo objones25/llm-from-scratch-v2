@@ -82,6 +82,7 @@ def _plan(**changes: object) -> Plan:
         "shard_tokens": 8,
         "min_tokens": None,
         "exclusion_sha256": "",
+        "read_order_sha256": "",
     }
     fields.update(changes)
     return Plan(**fields)  # type: ignore[arg-type]
@@ -245,6 +246,7 @@ def test_a_resume_with_no_sealed_shard_starts_over(tmp_path: Path, tok: Compiled
         {"shard_tokens": 16},
         {"min_tokens": 5},
         {"exclusion_sha256": "other"},
+        {"read_order_sha256": "other"},
     ],
 )
 def test_resume_refuses_when_the_plan_differs(tmp_path: Path, tok: CompiledTokenizer, change: dict[str, object]):
@@ -401,6 +403,7 @@ def _validation_list(texts: Sequence[str], files: Sequence[str]) -> ValidationLi
     return ValidationList(
         revision="rev-1",
         file_order=tuple(dict.fromkeys(files)),
+        file_groups=(tuple(dict.fromkeys(files)),),
         documents=documents,
         sha256="list-hash",
     )
@@ -489,6 +492,7 @@ def _validation_json(documents: int = 3) -> dict[str, object]:
         "config": "sample-100BT",
         "revision": "rev-1",
         "file_order": ["f1", "f2"],
+        "file_groups": [["f1"], ["f2"]],
         "documents": [{"id": f"id-{i}", "sha256": f"{i:064x}", "file": "f1"} for i in range(documents)],
     }
 
@@ -501,6 +505,7 @@ def test_validation_list_loads_documents_in_order(tmp_path: Path):
 
     assert [d.id for d in listing.documents] == ["id-0", "id-1", "id-2"]
     assert listing.file_order == ("f1", "f2")
+    assert listing.file_groups == (("f1",), ("f2",))
     assert listing.revision == "rev-1"
     assert len(listing.sha256) == 64
 
@@ -745,3 +750,77 @@ def test_validation_scan_reads_exactly_up_to_its_row_limit(monkeypatch: pytest.M
     found = prepare.find_validation_documents(_validation_list(texts, ["a", "a"]), lambda _name: iter(rows))
 
     assert [d.id for d in found] == ["id-0", "id-1"]
+
+
+GROUPS = (("a0", "a1", "a2", "a3"), ("b0", "b1", "b2", "b3"), ("c0", "c1", "c2", "c3"))
+FLAT = tuple(name for group in GROUPS for name in group)
+
+
+def test_read_order_is_the_first_file_of_every_group_then_the_second_of_every_group():
+    order = prepare.read_order(FLAT, GROUPS)
+
+    assert order == ("a0", "b0", "c0", "a1", "b1", "c1", "a2", "b2", "c2", "a3", "b3", "c3")
+
+
+def test_the_first_files_read_are_the_first_file_of_each_group_in_group_order():
+    order = prepare.read_order(FLAT, GROUPS)
+
+    assert order[: len(GROUPS)] == tuple(group[0] for group in GROUPS)
+
+
+def test_every_file_is_read_exactly_once():
+    order = prepare.read_order(FLAT, GROUPS)
+
+    assert sorted(order) == sorted(FLAT)
+    assert len(set(order)) == len(FLAT)
+
+
+def test_read_order_of_one_group_is_that_groups_order():
+    assert prepare.read_order(("x", "y", "z"), (("x", "y", "z"),)) == ("x", "y", "z")
+
+
+def test_groups_of_different_sizes_are_rejected():
+    groups = (("a0", "a1", "a2"), ("b0", "b1"))
+
+    with pytest.raises(PrepareError, match="divide"):
+        prepare.read_order(("a0", "a1", "a2", "b0", "b1"), groups)
+
+
+def test_groups_that_do_not_make_up_the_file_order_are_rejected():
+    with pytest.raises(PrepareError, match="file_order"):
+        prepare.read_order((*FLAT[:-1], "other"), GROUPS)
+
+
+def test_no_groups_are_rejected():
+    with pytest.raises(PrepareError, match="divide"):
+        prepare.read_order((), ())
+
+
+def test_validation_list_without_file_groups_is_rejected(tmp_path: Path):
+    data = _validation_json(2)
+    del data["file_groups"]
+    path = tmp_path / "ids.json"
+    path.write_text(json.dumps(data))
+
+    with pytest.raises(PrepareError, match="validation list"):
+        prepare.load_validation_list(path, expected_documents=2)
+
+
+def test_the_committed_validation_list_reads_ten_groups_of_fourteen_files_interleaved():
+    listing = prepare.load_validation_list(ROOT / "artifacts" / "validation_ids.json")
+
+    order = prepare.read_order(listing.file_order, listing.file_groups)
+
+    assert len(order) == 140
+    assert order[:10] == tuple(group[0] for group in listing.file_groups)
+    assert order[10:20] == tuple(group[1] for group in listing.file_groups)
+    assert {d.file for d in listing.documents} == set(order[:10])
+
+
+def test_groups_of_one_file_each_are_read_in_group_order():
+    assert prepare.read_order(("x", "y"), (("x",), ("y",))) == ("x", "y")
+
+
+def test_groups_with_no_files_are_rejected():
+    with pytest.raises(PrepareError, match="divide"):
+        prepare.read_order((), ((), ()))
