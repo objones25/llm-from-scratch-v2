@@ -143,17 +143,28 @@ def make_optimizer(model: Transformer, cfg: TrainConfig) -> AdamW:
 
 
 def training_step(
-    model: Transformer, optimizer: AdamW, ids: Tensor, targets: Tensor, step: int, cfg: TrainConfig
+    model: Transformer,
+    optimizer: AdamW,
+    ids: Tensor,
+    targets: Tensor,
+    step: int,
+    cfg: TrainConfig,
+    *,
+    n_targets: int | None = None,
 ) -> StepResult:
     """One optimizer step over ``micro_batches`` equal parts of the batch.
 
     Each part's summed loss is divided by the target count of the whole step, so the accumulated gradient is
     that of one large batch. A non-finite loss or gradient norm raises before the optimizer changes anything.
+
+    ``n_targets`` is the number of non-ignored targets. A caller that holds the batch on the CPU can count them
+    there and pass the count, which saves the device read that counting ``targets`` would cost.
     """
     rows = cfg.micro_batches * cfg.rows_per_micro_batch
     require(ids.shape == (rows, cfg.seq_len), f"expected {rows} rows of seq_len {cfg.seq_len}, got {tuple(ids.shape)}")
     require(targets.shape == ids.shape, f"targets {tuple(targets.shape)} differ from ids {tuple(ids.shape)}")
-    n_targets = int((targets != IGNORE_INDEX).sum())  # one sync, and the only data-dependent branch
+    if n_targets is None:
+        n_targets = int((targets != IGNORE_INDEX).sum())  # a device read when targets are on the GPU
     if n_targets == 0:
         raise ValueError("step has no targets: every position is ignored")
 

@@ -496,3 +496,29 @@ def test_non_finite_loss_and_gradient_errors_name_the_value():
 
     with pytest.raises(FloatingPointError, match=r"loss.*nan"):
         training_step(model, make_optimizer(model, STEP_CFG), ids, targets, 0, STEP_CFG)
+
+
+def test_a_target_count_passed_in_gives_the_same_step_without_reading_the_targets(monkeypatch):
+    ids, targets = make_batch(masked_rows=(1,))
+    counted = int((targets != IGNORE).sum())
+    free_model, passed_model = make_model(), make_model()
+    free = training_step(free_model, make_optimizer(free_model, STEP_CFG), ids, targets, 2, STEP_CFG)
+    reads: list[int] = []
+    original = torch.Tensor.__int__
+    monkeypatch.setattr(torch.Tensor, "__int__", lambda self: reads.append(1) or original(self))
+
+    passed = training_step(
+        passed_model, make_optimizer(passed_model, STEP_CFG), ids, targets, 2, STEP_CFG, n_targets=counted
+    )
+
+    assert reads == []
+    assert passed == free
+    assert all(torch.equal(a, b) for a, b in zip(free_model.parameters(), passed_model.parameters(), strict=True))
+
+
+def test_a_passed_target_count_of_zero_is_refused():
+    ids, targets = make_batch()
+    model = make_model()
+
+    with pytest.raises(ValueError, match="no target"):
+        training_step(model, make_optimizer(model, STEP_CFG), ids, targets, 0, STEP_CFG, n_targets=0)
