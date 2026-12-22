@@ -26,7 +26,7 @@ readonly BILLING_LAG_HOURS=2    # assumed delay before a pod's cost shows in bil
 readonly BILLING_SINCE=2026-12-21T00:00:00Z
 readonly API=https://api.runpod.io
 readonly VOLUME_NAME=packedlm-v2
-readonly VOLUME_GB=60
+readonly VOLUME_GB=80 # holds the data, the pretraining checkpoint, final weights and the SFT run (ruling R35)
 readonly POD_PREFIX=packedlm-
 # runpod/pytorch 3.1.0, CUDA 13.2, the newest non-release-candidate tag with CUDA 13 (no torch 2.16 tag exists;
 # the pod installs torch from uv.lock, so the image only has to provide the driver-side CUDA). Digest read from
@@ -164,6 +164,17 @@ api_ok() {
   case $code in
     2??) ;;
     *) die "RunPod answered $code for $1 $2: $(head -c 300 "$3" 2>/dev/null || true)" ;;
+  esac
+}
+
+# delete_pod ID: delete it; a pod that is already gone (404) counts as deleted, any other non-2xx answer dies
+delete_pod() {
+  local code
+  code=$(api DELETE "v2/pods/$1" "$tmpdir/reply.json") || die "could not reach RunPod to delete pod $1"
+  case $code in
+    2??) ;;
+    404) log "pod $1 is already gone" ;;
+    *) die "RunPod answered $code for DELETE v2/pods/$1: $(head -c 300 "$tmpdir/reply.json" 2>/dev/null || true)" ;;
   esac
 }
 
@@ -405,28 +416,44 @@ recover_create() { # recover_create STAGE INTENT_ID HTTP_CODE REASON; always exi
 }
 
 # The smoke pod keeps running after it writes its result, so this can read it, then deletes the pod.
+# The exec endpoint is POST /v2/pods/{id}/exec: it answers 200 with stdout, stderr and exitCode (null if it timed
+# out) for any command, whether it succeeded or not; 404 for a pod that does not exist; and 409 (the container is
+# not up yet) or 503 (exec busy) with Retry-After, which this retries. Any other answer deletes the pod at once
+# (OpenAPI document https://api.runpod.io/v2/openapi.json, read 2026-12-21).
 smoke_wait() {
   local pod_id=$1 committed=$2 smoke_cost=$3
-  local poll_seconds=${PACKEDLM_POLL_SECONDS:-$POLL_SECONDS_DEFAULT} poll_limit=${PACKEDLM_POLL_LIMIT:-$POLL_LIMIT_DEFAULT} polls=0 code
+  local poll_seconds=${PACKEDLM_POLL_SECONDS:-$POLL_SECONDS_DEFAULT} poll_limit=${PACKEDLM_POLL_LIMIT:-$POLL_LIMIT_DEFAULT} polls=0 code exit_code
   local command='{"command": ["cat", "/workspace/runs/smoke/result.json"], "timeoutSeconds": 20}'
   while ((polls < poll_limit)); do
     polls=$((polls + 1))
     code=$(api POST "v2/pods/$pod_id/exec" "$tmpdir/exec.json" "$command") || code=000
-    [[ $code != 404 ]] || die "pod $pod_id is gone and left no smoke result; its log is on the volume under logs/"
-    if [[ $code == 2?? && $(py json-field exitCode <"$tmpdir/exec.json") == 0 ]]; then
-      py json-field stdout <"$tmpdir/exec.json" >"$tmpdir/smoke.json"
-      api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
-      local total report_status=0
-      total=$(awk -v a="$committed" -v b="$smoke_cost" 'BEGIN { print a + b }')
-      py smoke-report --result "$tmpdir/smoke.json" --committed "$total" --price "$A100_PRICE_USD" --limit "$SMOKE_LIMIT_USD" || report_status=$?
-      [[ $report_status -eq 0 ]] || die "smoke projects the project above \$$SMOKE_LIMIT_USD; decide before pretraining"
-      append_record "$(py smoke-event --result "$tmpdir/smoke.json")"
-      return 0
-    fi
+    case $code in
+      404) die "pod $pod_id is gone and left no smoke result; its log is on the volume under logs/" ;;
+      000 | 409 | 503) ;; # no answer, the container is still starting, or exec is busy: try again
+      2??)
+        exit_code=$(py json-field exitCode <"$tmpdir/exec.json") || smoke_abort "$pod_id" "the exec answer has no exitCode"
+        if [[ $exit_code == 0 ]]; then
+          py json-field stdout <"$tmpdir/exec.json" >"$tmpdir/smoke.json" || smoke_abort "$pod_id" "the exec answer has no stdout"
+          delete_pod "$pod_id"
+          local total report_status=0
+          total=$(awk -v a="$committed" -v b="$smoke_cost" 'BEGIN { print a + b }')
+          py smoke-report --result "$tmpdir/smoke.json" --committed "$total" --price "$A100_PRICE_USD" --limit "$SMOKE_LIMIT_USD" || report_status=$?
+          [[ $report_status -eq 0 ]] || die "smoke projects the project above \$$SMOKE_LIMIT_USD (or its result could not be read); decide before pretraining"
+          append_record "$(py smoke-event --result "$tmpdir/smoke.json")"
+          return 0
+        fi
+        ;; # a non-zero exit code: the result file is not there yet
+      *) smoke_abort "$pod_id" "RunPod answered $code for the exec request: $(head -c 300 "$tmpdir/exec.json" 2>/dev/null || true)" ;;
+    esac
     sleep "$poll_seconds"
   done
-  api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+  delete_pod "$pod_id"
   die "no smoke result came back from pod $pod_id before the poll limit; deleted the pod. Its log is on the volume under logs/"
+}
+
+smoke_abort() { # smoke_abort POD_ID REASON: a pod that cannot be asked for its result is deleted, not left billing
+  delete_pod "$1"
+  die "$2; deleted pod $1. Its log is on the volume under logs/"
 }
 
 cmd_secrets() {
@@ -497,7 +524,7 @@ cmd_stop() {
       sleep "$poll_seconds"
     done
     log "terminating pod $id"
-    api_ok DELETE "v2/pods/$id" "$tmpdir/reply.json"
+    delete_pod "$id"
   done
 }
 

@@ -93,7 +93,7 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
   for stage in prepare smoke pretrain sft evaluate; do
     printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
     : >"$FAKE_STATE/calls.log"
-    printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+    printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"eval_seconds_per_event\\": 12.5}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
     typed "$stage" "$stage"
     [ "$status" -eq 0 ] || { echo "stage $stage: $output"; false; }
     [[ $(body_field stopAt) == 20* ]]
@@ -332,7 +332,7 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
 }
 
 @test "smoke prints the projection, deletes the pod and succeeds within the limit" {
-  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"eval_seconds_per_event\\": 12.5, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
   typed smoke smoke
   [ "$status" -eq 0 ]
   [[ $output == *"smoke throughput: 30,650 tokens/s"* ]]
@@ -342,7 +342,7 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
 }
 
 @test "smoke exits non-zero when the project projects above 235 dollars" {
-  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 20000.0, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 20000.0, \\"eval_seconds_per_event\\": 12.5, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
   typed smoke smoke
   [ "$status" -ne 0 ]
   [[ $output == *"OVER the limit"* ]]
@@ -559,4 +559,77 @@ print(int(datetime.fromisoformat(sys.argv[1]).timestamp()))' "$(body_field stopA
   pod_list '{"id": "pod-live", "name": "packedlm-sft", "status": "RUNNING"}' >"$FAKE_STATE/pods.json"
   PACKEDLM_POLL_SECONDS=0 run -0 /bin/bash "$LAUNCH" stop
   grep -qF '[p]ackedlm.train' "$FAKE_STATE"/body.*
+}
+
+# ---- final review fixes ----
+
+smoke_result() { # a good smoke result as the pod's exec answer
+  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"eval_seconds_per_event\\": 12.5, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+}
+
+@test "the volume is created with 80 GB" {
+  printf '{"networkVolumes": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/volumes.json"
+  typed prepare prepare
+  [ "$status" -eq 0 ]
+  n=$(grep -n '^POST /v2/network-volumes$' "$FAKE_STATE/calls.log" | head -n 1 | cut -d: -f1)
+  [[ $(cat "$FAKE_STATE/body.$n") == *'"size": 80'* ]]
+}
+
+@test "stop treats a pod that is already gone (404 on the delete) as stopped" {
+  printf '{"pods": [{"id": "pod-live", "name": "packedlm-pretrain", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  printf '404' >"$FAKE_STATE/delete_code"
+  run -0 /bin/bash "$LAUNCH" stop
+  [[ $output == *"already gone"* ]]
+}
+
+@test "stop still fails when the delete fails for another reason" {
+  printf '{"pods": [{"id": "pod-live", "name": "packedlm-pretrain", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  printf '500' >"$FAKE_STATE/delete_code"
+  run /bin/bash "$LAUNCH" stop
+  [ "$status" -ne 0 ]
+  [[ $output == *"500"* ]]
+}
+
+@test "smoke deletes the pod at once when the exec request is refused, not after the poll limit" {
+  local code
+  for code in 400 401 403 413 422 500 502; do
+    : >"$FAKE_STATE/calls.log"
+    rm -f "$FAKE_STATE/exec_calls"
+    printf '%s' "$code" >"$FAKE_STATE/exec_code"
+    printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+    : >"$ROOT/.launches.jsonl"
+    typed smoke smoke
+    [ "$status" -ne 0 ] || { echo "code $code: $output"; false; }
+    [[ $output == *"answered $code"* ]]
+    [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+    [ "$(cat "$FAKE_STATE/exec_calls")" -eq 1 ]
+  done
+}
+
+@test "smoke keeps polling while the container is starting (409) or exec is busy (503), then reads the result" {
+  smoke_result
+  printf '409' >"$FAKE_STATE/exec_code.1"
+  printf '503' >"$FAKE_STATE/exec_code.2"
+  typed smoke smoke
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_STATE/exec_calls")" -eq 3 ]
+  [[ $output == *"smoke throughput: 30,650 tokens/s"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+}
+
+@test "smoke deletes the pod when the exec answer is 200 but has no exitCode" {
+  printf '{"stdout": "x"}' >"$FAKE_STATE/exec.json"
+  typed smoke smoke
+  [ "$status" -ne 0 ]
+  [[ $output == *"exitCode"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+  [ "$(cat "$FAKE_STATE/exec_calls")" -eq 1 ]
+}
+
+@test "smoke finishes even when its pod is already gone by the time it is deleted" {
+  smoke_result
+  printf '404' >"$FAKE_STATE/delete_code"
+  typed smoke smoke
+  [ "$status" -eq 0 ]
+  [[ $output == *"smoke throughput"* ]]
 }

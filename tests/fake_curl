@@ -70,10 +70,17 @@ case "$method $path" in
     if [[ -e $state/secret_exists ]]; then code=409; else code=201; fi
     reply='{"id": "s1"}'
     ;;
-  "POST /v2/pods/"*/exec) reply=$(cat "$state/exec.json") ;;
+  "POST /v2/pods/"*/exec)
+    # exec_code.N, when it exists, is the HTTP code of the Nth exec call; exec_code is the code of the rest
+    execs=$(($(cat "$state/exec_calls" 2>/dev/null || echo 0) + 1))
+    printf '%s' "$execs" >"$state/exec_calls"
+    if [[ -e $state/exec_code.$execs ]]; then code=$(cat "$state/exec_code.$execs"); elif [[ -e $state/exec_code ]]; then code=$(cat "$state/exec_code"); fi
+    if [[ $code == 2* ]]; then reply=$(cat "$state/exec.json"); else reply='{"error": "not now"}'; fi
+    ;;
   "POST /v2/pods/"*/action) ;;
   "DELETE /v2/pods/"* | "DELETE /v2/network-volumes/"*)
     code=204
+    if [[ -e $state/delete_code ]]; then code=$(cat "$state/delete_code"); fi # the HTTP code a test wants for deletes
     reply=''
     ;;
   *)
