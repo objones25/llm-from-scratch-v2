@@ -42,7 +42,7 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   [ "$(train_runs)" -eq 2 ]
   [[ $(head -n 1 "$FAKE_STATE/train_calls.log") == *"--stop-after-step 200"* ]]
   [ -e "$WORKSPACE/runs/smoke/attempt1.log.jsonl" ]
-  [[ $(cat "$WORKSPACE/runs/smoke/result.json") == *'"throughput_tokens_per_s": 30000.0'* ]]
+  [[ $(cat "$WORKSPACE/runs/smoke/result.json") == *'"throughput_tokens_per_s": 524288.0'* ]]
   [[ $(cat "$WORKSPACE/runs/smoke/result.json") == *'"resume_losses_match": true'* ]]
 }
 
@@ -103,9 +103,9 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   [[ $(cat "$FAKE_STATE/train_calls.log") == *"--init $WORKSPACE/runs/pretrain/final"* ]]
 }
 
-@test "a requested stop deletes the pod without restarting training" {
+@test "a requested stop deletes the pod without restarting training, and exits 4 so a failed delete never reads as finished" {
   FAKE_REQUEST_STOP=1 pod_entry pretrain
-  [ "$status" -eq 0 ]
+  [ "$status" -eq 4 ]
   [ "$(train_runs)" -eq 1 ]
   [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
 }
@@ -263,4 +263,158 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   FAKE_SHA256=1111111111111111111111111111111111111111111111111111111111111111 pod_entry evaluate
   [ "$status" -eq 1 ]
   [[ $output == *"sha256"* ]]
+}
+
+# ---- final review fixes ----
+
+@test "smoke times steps 21 to 120 from the log timestamps and takes the evaluation out of that time" {
+  FAKE_HANG_AT=120 pod_entry smoke
+  [ "$status" -eq 0 ]
+  result=$(cat "$WORKSPACE/runs/smoke/result.json")
+  # 110 s from the record of step 20 to that of step 120, 10 s of them validation and sampling: 100 steps in 100 s
+  [[ $result == *'"throughput_tokens_per_s": 524288.0'* ]]
+  [[ $result == *'"eval_seconds_per_event": 10.0'* ]]
+}
+
+@test "smoke passes when the resumed losses drift a little after step 101, and records how far" {
+  FAKE_HANG_AT=120 FAKE_DRIFT=1 pod_entry smoke
+  [ "$status" -eq 0 ]
+  result=$(cat "$WORKSPACE/runs/smoke/result.json")
+  [[ $result == *'"resume_max_abs_diff_102_120": 0.004'* ]]
+  [[ $result == *'"resume_step_101_rel_diff": 0.0'* ]]
+}
+
+@test "smoke trains with validation and sampling every 100 steps, and its W&B run is named and tagged smoke" {
+  FAKE_HANG_AT=120 pod_entry smoke
+  [ "$status" -eq 0 ]
+  first=$(head -n 1 "$FAKE_STATE/train_calls.log")
+  [[ $first == *"--validate-every 100 --sample-every 100"* ]]
+  [[ $first == *"--wandb-name smoke --wandb-tag smoke"* ]]
+}
+
+@test "the other stages train with the design's validation interval and the stage's own W&B name" {
+  pod_entry pretrain
+  [ "$status" -eq 0 ]
+  [[ $(cat "$FAKE_STATE/train_calls.log") != *"--validate-every"* ]]
+  [[ $(cat "$FAKE_STATE/train_calls.log") != *"--wandb-name"* ]]
+}
+
+@test "smoke deletes its checkpoints once the result is written, and keeps its logs and the result" {
+  FAKE_HANG_AT=120 pod_entry smoke
+  [ "$status" -eq 0 ]
+  smoke=$WORKSPACE/runs/smoke
+  [ -s "$smoke/result.json" ]
+  [ -s "$smoke/train.log.jsonl" ]
+  [ -s "$smoke/attempt1.log.jsonl" ]
+  [ -z "$(ls "$smoke"/step_*.pt* 2>/dev/null)" ]
+  [ ! -e "$smoke/latest.json" ]
+  [[ $output == *"deleted the smoke checkpoints"* ]]
+}
+
+@test "smoke deletes no checkpoint when its result was not written" {
+  FAKE_HANG_AT=120 FAKE_DIVERGE=1 pod_entry smoke
+  [ "$status" -eq 1 ]
+  [ ! -e "$WORKSPACE/runs/smoke/result.json" ]
+  [ -e "$WORKSPACE/runs/smoke/step_100.pt" ]
+  [ -e "$WORKSPACE/runs/smoke/latest.json" ]
+}
+
+pretrain_checkpoints() { # three checkpoints, the newest named by latest.json with the digest the fake sha256sum gives
+  local run=$WORKSPACE/runs/pretrain step
+  mkdir -p "$run/final"
+  : >"$run/final/model.safetensors"
+  for step in 100 200 300; do printf 'weights %s' "$step" >"$run/step_$step.pt"; done
+  printf 'partial' >"$run/step_400.pt.tmp"
+  printf '{"file": "step_300.pt", "sha256": "b32be3dc6b47d2d294bd0d17b1440f7bbc5424f13b62fa360ee8b904ca4d296e", "step": 300}' >"$run/latest.json"
+  printf '{"file": "step_100.pt", "sha256": "ffff", "step": 100}' >"$run/best.json"
+}
+
+@test "after DONE.json pretraining keeps final/ and only the newest verified checkpoint" {
+  pretrain_checkpoints
+  pod_entry pretrain
+  [ "$status" -eq 0 ]
+  run_dir=$WORKSPACE/runs/pretrain
+  [ -e "$run_dir/DONE.json" ]
+  [ -e "$run_dir/final/model.safetensors" ]
+  [ -e "$run_dir/step_300.pt" ]
+  [ -e "$run_dir/latest.json" ]
+  [ ! -e "$run_dir/step_100.pt" ]
+  [ ! -e "$run_dir/step_200.pt" ]
+  [ ! -e "$run_dir/step_400.pt.tmp" ]
+  [ ! -e "$run_dir/best.json" ]
+  [ -s "$run_dir/train.log.jsonl" ]
+}
+
+@test "pretraining prunes nothing when the newest checkpoint does not match its digest" {
+  pretrain_checkpoints
+  FAKE_SHA256=0000000000000000000000000000000000000000000000000000000000000000 pod_entry pretrain
+  [ "$status" -eq 0 ]
+  [[ $output == *"keeping every checkpoint"* ]]
+  [ -e "$WORKSPACE/runs/pretrain/step_100.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_200.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_300.pt" ]
+}
+
+@test "pretraining prunes nothing when final/ was not exported" {
+  pretrain_checkpoints
+  rm -rf "$WORKSPACE/runs/pretrain/final"
+  pod_entry pretrain
+  [ "$status" -eq 0 ]
+  [ -e "$WORKSPACE/runs/pretrain/step_100.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_200.pt" ]
+}
+
+@test "pretraining that did not finish deletes no checkpoint" {
+  pretrain_checkpoints
+  FAKE_TRAIN_FAIL=1 pod_entry pretrain
+  [ "$status" -eq 1 ]
+  [ ! -e "$WORKSPACE/runs/pretrain/DONE.json" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_100.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_200.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_300.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/best.json" ]
+}
+
+@test "sft keeps all its checkpoints" {
+  pretrain_checkpoints
+  mkdir -p "$WORKSPACE/runs/sft"
+  printf 'x' >"$WORKSPACE/runs/sft/step_100.pt"
+  printf 'x' >"$WORKSPACE/runs/sft/step_200.pt"
+  pod_entry sft
+  [ "$status" -eq 0 ]
+  [ -e "$WORKSPACE/runs/sft/step_100.pt" ]
+  [ -e "$WORKSPACE/runs/pretrain/step_100.pt" ]
+}
+
+@test "training that stops on a non-finite loss (exit 3) is not restarted, and the pod is deleted" {
+  FAKE_TRAIN_EXIT=3 pod_entry pretrain
+  [ "$status" -eq 1 ]
+  [ "$(train_runs)" -eq 1 ]
+  [[ $output == *"non-finite"* ]]
+  [[ $output != *"restart 1 of 3"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+}
+
+@test "training that exits with another error status is still restarted" {
+  FAKE_TRAIN_EXIT=7 pod_entry pretrain
+  [ "$status" -eq 1 ]
+  [ "$(train_runs)" -eq 4 ]
+}
+
+@test "evaluate also scores the old checkpoint as a chat model into chat-old.json, with the new chat model's arguments" {
+  pod_entry evaluate
+  [ "$status" -eq 0 ]
+  new=$(grep -F -- "--out $WORKSPACE/eval/chat.json" "$FAKE_STATE/evaluate_calls.log")
+  old=$(grep -F -- "--out $WORKSPACE/eval/chat-old.json" "$FAKE_STATE/evaluate_calls.log")
+  [ -n "$new" ]
+  [ -n "$old" ]
+  [[ $old == "--weights $WORKSPACE/old-v1 --out $WORKSPACE/eval/chat-old.json --kind chat --validation $WORKSPACE/data/validation --prompts artifacts/comparison_prompts.json" ]]
+  [[ $new == "--weights $WORKSPACE/runs/sft/final --out $WORKSPACE/eval/chat.json --kind chat --validation $WORKSPACE/data/validation --prompts artifacts/comparison_prompts.json" ]]
+}
+
+@test "a failure scoring the old chat model deletes the pod" {
+  FAKE_EVALUATE_FAIL_OUT=chat-old.json pod_entry evaluate
+  [ "$status" -eq 1 ]
+  [[ $output == *"evaluate chat (old) failed"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
 }

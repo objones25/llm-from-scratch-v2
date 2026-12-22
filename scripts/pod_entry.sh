@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 #
 # pod_entry.sh: runs inside the RunPod pod, started by scripts/launch.sh from the exact pushed commit.
-# Installs from uv.lock, checks torch and the GPU, runs one stage, restarts training at most 3 times, keeps logs
-# on the volume, and deletes the pod when it fails and when it succeeds (smoke excepted: launch.sh reads the result,
-# then deletes it). If the delete on success fails, the script exits 0, RunPod reports the stopped pod with exit
-# code 0 (restart policy NEVER), and launch.sh records the stage as finished and deletes the pod.
+# Installs from uv.lock, checks torch and the GPU, runs one stage, restarts training at most 3 times (never after a
+# non-finite loss, which train exits with 3), keeps logs on the volume, and deletes the pod when it fails and when
+# it succeeds (smoke excepted: launch.sh reads the result, then deletes it). If the delete on success fails, the
+# script exits 0, RunPod reports the stopped pod with exit code 0 (restart policy NEVER), and launch.sh records the
+# stage as finished and deletes the pod. A stop asked for with `launch.sh stop` exits 4, so a failed delete there
+# is never mistaken for a finished stage.
 # bash-target: 3.2
 
 # shellcheck disable=SC2310,SC2312 # every command whose failure matters is checked explicitly (|| die / || fail), so set -e is a backstop here, not the plan
@@ -15,6 +17,9 @@ readonly DEADLINE_MARGIN_S=600 # before the pod's stop time: SIGTERM so training
 readonly UV_VERSION=0.13.7
 readonly SMOKE_KILL_STEP=120
 readonly SMOKE_STEPS=200
+readonly SMOKE_EVAL_EVERY=100 # validation and sampling during smoke, so the GPU runs them once before pretraining
+readonly EXIT_NON_FINITE=3    # packedlm.train's exit status after a non-finite loss
+readonly EXIT_STOPPED=4       # this script's exit status after `launch.sh stop`
 readonly SMOKE_RESULT_WAIT_S=${PACKEDLM_SMOKE_RESULT_WAIT_S:-1200}
 
 # OLD_WEIGHTS_*: the converted old checkpoint, public on Hugging Face. The revision and the digest of
@@ -108,7 +113,7 @@ supervise() {
     if [[ -e $workspace/stop.requested ]]; then
       log "a stop was requested; the checkpoint is saved"
       delete_self
-      exit 0
+      exit "$EXIT_STOPPED"
     fi
     ((attempt == 0)) || log "restart $attempt of $MAX_RESTARTS, resuming from the latest checkpoint"
     [[ $(seconds_left) -gt 0 ]] || fail "the time limit passed before the stage finished; the checkpoint is on the volume, rerun the same command"
@@ -117,6 +122,7 @@ supervise() {
     status=0
     run_with_deadline "${train_command[@]}" || status=$?
     log "training exited with status $status"
+    ((status != EXIT_NON_FINITE)) || fail "training stopped on a non-finite loss or gradient (exit $EXIT_NON_FINITE); restarting would repeat it, so the pod is deleted and the last good checkpoint is on the volume"
   done
   [[ -e $run_dir/DONE.json ]] || fail "training did not finish after $MAX_RESTARTS restarts"
 }
@@ -143,18 +149,66 @@ stage_prepare() {
   done
 }
 
+# verified_checkpoint RUN_DIR POINTER: prints the checkpoint file POINTER (latest.json) names, and fails unless that
+# file exists and has the sha256 the pointer records
+verified_checkpoint() {
+  local dir=$1 pointer=$2 name digest
+  [[ -e $dir/$pointer ]] || return 1
+  name=$(budget json-field file <"$dir/$pointer") || return 1
+  digest=$(budget json-field sha256 <"$dir/$pointer") || return 1
+  [[ $name =~ ^step_[0-9]+\.pt$ && -f $dir/$name ]] || return 1
+  [[ $(sha256_of "$dir/$name") == "$digest" ]] || return 1
+  printf '%s' "$name"
+}
+
+# After DONE.json and the exported final/ weights exist, keep only the newest verified checkpoint (ruling R35): the
+# 80 GB volume must hold the SFT run next to what pretraining left. Logs, samples, DONE.json and final/ stay.
+prune_pretrain_checkpoints() {
+  local run_dir=$runs/pretrain keep path best
+  if [[ ! -e $run_dir/DONE.json || ! -e $run_dir/final/model.safetensors ]]; then
+    log "pretraining has no DONE.json and exported weights; keeping every checkpoint"
+    return 0
+  fi
+  if ! keep=$(verified_checkpoint "$run_dir" latest.json); then
+    log "the newest checkpoint is missing or does not match its recorded sha256; keeping every checkpoint"
+    return 0
+  fi
+  for path in "$run_dir"/step_*.pt "$run_dir"/step_*.pt.tmp; do
+    [[ -e $path ]] || continue
+    if [[ ${path##*/} != "$keep" ]]; then
+      rm -f -- "$path" || log "could not delete $path"
+    fi
+  done
+  if [[ -e $run_dir/best.json ]]; then
+    best=$(budget json-field file <"$run_dir/best.json") || best=''
+    if [[ $best != "$keep" ]]; then rm -f -- "${run_dir:?}/best.json" || log "could not delete $run_dir/best.json"; fi
+  fi
+  log "kept final/ and $keep in $run_dir; deleted the other checkpoints"
+}
+
 stage_train() {
   supervise "$1" "$runs/$1"
+  if [[ $1 == pretrain ]]; then prune_pretrain_checkpoints; fi
   log "stage $1 finished"
 }
 
-# smoke: 200 steps, kill -9 once step 120 is logged, resume from the step-100 checkpoint, and require the same
-# losses for steps 101 to 120. The result is left for launch.sh to read, then this pod waits to be deleted.
+# Only once result.json exists: the checkpoints are 5.7 GB each and smoke is never resumed (ruling R35).
+delete_smoke_checkpoints() {
+  local dir=$1
+  [[ -s $dir/result.json ]] || return 0
+  rm -f -- "${dir:?}"/step_*.pt "${dir:?}"/step_*.pt.tmp "${dir:?}/latest.json" "${dir:?}/best.json" || log "could not delete the smoke checkpoints"
+  log "deleted the smoke checkpoints; the logs and result.json stay"
+}
+
+# smoke: 200 steps, kill -9 once step 120 is logged, resume from the step-100 checkpoint, and require the losses for
+# steps 101 to 120 to agree (step 101 within 1e-5 relative, the rest within 0.01: GPU kernels are not bit-exact).
+# Validation and sampling run every 100 steps. The result is left for launch.sh to read, then this pod waits to be
+# deleted.
 stage_smoke() {
   local dir=$runs/smoke pid first_log=$runs/smoke/attempt1.log.jsonl
   rm -rf -- "${dir:?}"
   mkdir -p "$dir"
-  train_cmd pretrain "$dir" --stop-after-step "$SMOKE_STEPS"
+  train_cmd pretrain "$dir" --stop-after-step "$SMOKE_STEPS" --validate-every "$SMOKE_EVAL_EVERY" --sample-every "$SMOKE_EVAL_EVERY" --wandb-name smoke --wandb-tag smoke
   "${train_command[@]}" &
   pid=$!
   child=$pid
@@ -170,7 +224,8 @@ stage_smoke() {
   log "killed training with SIGKILL after step $SMOKE_KILL_STEP; resuming"
   mv "$dir/train.log.jsonl" "$first_log"
   run_with_deadline "${train_command[@]}" || fail "the resumed smoke run failed"
-  budget smoke-check --first-log "$first_log" --second-log "$dir/train.log.jsonl" --out "$dir/result.json" || fail "the resumed losses for steps 101 to 120 do not match the first run, or throughput is missing"
+  budget smoke-check --first-log "$first_log" --second-log "$dir/train.log.jsonl" --out "$dir/result.json" || fail "the resumed losses for steps 101 to 120 do not match the first run within the tolerance (step 101: 1e-5 relative, then 0.01), or the timing is missing"
+  delete_smoke_checkpoints "$dir"
   log "smoke result written; waiting up to $SMOKE_RESULT_WAIT_S s for launch.sh to read it and delete this pod"
   sleep "$SMOKE_RESULT_WAIT_S"
 }
@@ -216,7 +271,14 @@ stage_evaluate() {
   old_protocol_check "$old" old
   old_protocol_check "$runs/pretrain/final" new
   uv run python -m packedlm.evaluate --weights "$runs/pretrain/final" --out "$workspace/eval/base.json" --kind base --validation "$data/validation" || fail "evaluate base failed"
-  uv run python -m packedlm.evaluate --weights "$runs/sft/final" --out "$workspace/eval/chat.json" --kind chat --validation "$data/validation" --prompts artifacts/comparison_prompts.json || fail "evaluate chat failed"
+  chat_evaluation "$runs/sft/final" "$workspace/eval/chat.json" || fail "evaluate chat failed"
+  chat_evaluation "$old" "$workspace/eval/chat-old.json" || fail "evaluate chat (old) failed"
+}
+
+# chat_evaluation WEIGHTS OUT: benchmarks, SmolTalk loss and the comparison prompts; the new and the old model go
+# through this one command line
+chat_evaluation() {
+  uv run python -m packedlm.evaluate --weights "$1" --out "$2" --kind chat --validation "$data/validation" --prompts artifacts/comparison_prompts.json
 }
 
 main() {
