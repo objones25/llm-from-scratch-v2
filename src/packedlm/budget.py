@@ -528,8 +528,9 @@ def check_resume(first_attempt: Sequence[str], second_attempt: Sequence[str], *,
         raise BudgetError(f"the resumed run logged a step below step {first}: it did not continue from the checkpoint")
     before = step_losses(first_attempt, first=first, last=last)
     after = step_losses(second_attempt, first=first, last=last)
-    first_diff = abs(after[first] - before[first])
-    first_rel = first_diff / abs(before[first]) if before[first] != 0 else math.inf * (first_diff > 0)
+    if before[first] == 0 or not math.isfinite(before[first]):
+        raise BudgetError(f"step {first}: the first run's loss {before[first]!r} cannot be compared by relative error")
+    first_rel = abs(after[first] - before[first]) / abs(before[first])
     if not first_rel <= RESUME_FIRST_STEP_REL_TOL:
         raise BudgetError(
             f"step {first}: loss {before[first]!r} before the kill, {after[first]!r} after the resume "

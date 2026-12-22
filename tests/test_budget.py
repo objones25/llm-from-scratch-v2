@@ -457,6 +457,23 @@ def test_the_first_resumed_step_must_match_within_a_relative_1e_minus_5():
         budget.check_resume(first, far, first=101, last=120)
 
 
+def test_the_first_resumed_step_after_the_checkpoint_is_checked_against_the_absolute_tolerance_too():
+    first = [_step(s, 3.0) for s in range(95, 121)]
+    second = [_step(s, 3.0 + (0.02 if s == 102 else 0.0)) for s in range(101, 121)]
+
+    with pytest.raises(BudgetError, match="step 102"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+@pytest.mark.parametrize("loss", [0.0, float("inf")])
+def test_a_first_step_loss_that_cannot_be_compared_relatively_is_refused(loss: float):
+    first = [_step(s, loss if s == 101 else 3.0) for s in range(95, 121)]
+    second = [_step(s, 3.0) for s in range(101, 121)]
+
+    with pytest.raises(BudgetError, match="relative"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
 def test_a_step_101_mismatch_fails_even_though_it_is_inside_the_later_steps_absolute_tolerance():
     first = [_step(s, 3.0) for s in range(95, 121)]
     second = [_step(s, 3.0 + (0.005 if s == 101 else 0.0)) for s in range(101, 121)]
@@ -533,6 +550,35 @@ def test_smoke_timing_with_the_window_end_missing_raises():
         budget.smoke_timing(_smoke_log()[:-1], first=20, last=120)
 
 
+@pytest.mark.parametrize(("first", "last"), [(0, 120), (120, 120), (121, 120)])
+def test_smoke_timing_refuses_an_empty_or_reversed_window(first: int, last: int):
+    with pytest.raises(BudgetError, match="window"):
+        budget.smoke_timing(_smoke_log(), first=first, last=last)
+
+
+@pytest.mark.parametrize("step", [20, 119])
+def test_an_evaluation_at_either_end_of_the_window_counts(step: int):
+    lines = [line.replace('"evaluation", "step": 100', f'"evaluation", "step": {step}') for line in _smoke_log()]
+
+    assert budget.smoke_timing(lines, first=20, last=120).eval_s_per_event == pytest.approx(10.0)
+
+
+def test_two_evaluations_are_both_taken_out_of_the_time_and_reported_as_their_median():
+    lines = [*_smoke_log(), _evaluation(60, 25.0, 5.0)]  # 30 s more evaluation inside the window
+
+    timing = budget.smoke_timing(lines, first=20, last=120)
+
+    assert timing.tokens_per_s == pytest.approx(100 * budget.TOKENS_PER_STEP / (203.0 - 30.0))
+    assert timing.eval_s_per_event == pytest.approx(20.0)
+
+
+def test_smoke_timing_refuses_evaluation_that_fills_the_whole_window():
+    lines = [line.replace('"validate_s": 7.0', '"validate_s": 210.0') for line in _smoke_log()]  # 213 s = the window
+
+    with pytest.raises(BudgetError, match="no time left"):
+        budget.smoke_timing(lines, first=20, last=120)
+
+
 def test_smoke_timing_refuses_evaluation_longer_than_the_window():
     lines = [line.replace('"validate_s": 7.0', '"validate_s": 5000.0') for line in _smoke_log()]
 
@@ -585,7 +631,7 @@ def test_smoke_check_writes_the_resume_differences_and_the_timing_to_the_result(
     result = json.loads(out.read_text())
     assert code == 0
     assert result["resume_max_abs_diff_102_120"] == pytest.approx(0.003)
-    assert result["resume_step_101_rel_diff"] == 0.0
+    assert result["resume_step_101_rel_diff"] == pytest.approx(0.0)
     assert result["resume_losses_match"] is True
     assert result["eval_seconds_per_event"] == pytest.approx(10.0)
     assert result["throughput_tokens_per_s"] == pytest.approx(100 * budget.TOKENS_PER_STEP / 203.0)
@@ -875,7 +921,9 @@ def test_a_restart_from_step_one_is_not_a_resume_even_if_the_losses_agree():
 def test_a_resumed_log_that_starts_at_the_first_step_after_the_checkpoint_passes_and_one_step_late_does_not():
     first = [_step(s, 1.0) for s in range(1, 121)]
 
-    assert budget.check_resume(first, [_step(s, 1.0) for s in range(101, 121)], first=101, last=120).max_abs_diff == 0.0
+    assert budget.check_resume(
+        first, [_step(s, 1.0) for s in range(101, 121)], first=101, last=120
+    ).max_abs_diff == pytest.approx(0.0)
     with pytest.raises(BudgetError, match="first step record is 102, not 101"):
         budget.check_resume(first, [_step(s, 1.0) for s in range(102, 121)], first=101, last=120)
 
