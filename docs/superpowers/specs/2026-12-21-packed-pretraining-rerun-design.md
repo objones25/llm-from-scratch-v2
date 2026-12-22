@@ -130,7 +130,7 @@ W&B takes numbers. Standard `logging` takes events, as JSON lines on the volume.
 | When | Metrics |
 |---|---|
 | Every step (about 17 s) | loss, LR, gradient norm before clipping, tokens/s, step time, data wait, real-token share, peak GPU memory, estimated spend |
-| Every 100 steps | per block: gradient norm, update-to-weight ratio, residual-stream norm, input/output cosine, share of inactive MLP gates, largest attention logit; plus final-norm output size |
+| Every 100 steps | per block: gradient norm, update-to-weight ratio, residual-stream norm, input/output cosine, share of inactive MLP gates, largest attention logit, mean attention entropy, mean output norm of the q, k, v, attention-output and MLP down projections; plus final-norm output size |
 | Every 500 steps | packed validation loss, old-protocol validation loss, greedy answers to 8 fixed prompts |
 
 The run alerts and stops on a non-finite loss or gradient. It alerts and keeps going if throughput falls below 70% of the smoke-run value, or if an attention logit passes 1,000.

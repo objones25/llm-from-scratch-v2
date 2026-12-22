@@ -10,7 +10,18 @@ from packedlm.metrics import block_health, gradient_health
 from packedlm.model import Transformer
 
 TINY = ModelConfig(vocab_size=32, d_model=16, n_layers=3, n_heads=4, n_kv_heads=2, d_ff=24, rope_theta=10000.0)
-BLOCK_METRICS = ("residual_norm", "input_output_cosine", "inactive_gate_share", "max_attention_logit")
+BLOCK_METRICS = (
+    "residual_norm",
+    "input_output_cosine",
+    "inactive_gate_share",
+    "max_attention_logit",
+    "attention_entropy",
+    "q_proj_output_norm",
+    "k_proj_output_norm",
+    "v_proj_output_norm",
+    "out_proj_output_norm",
+    "w_down_output_norm",
+)
 
 
 def _model(config: ModelConfig = TINY) -> Transformer:
@@ -234,6 +245,83 @@ def test_input_output_cosine_is_taken_per_token_over_the_feature_axis():
     expected = float(((a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1))).mean())
     assert 0.0 < expected < 0.95
     assert health["health/block_00/input_output_cosine"] == pytest.approx(expected, rel=1e-4)
+
+
+def test_attention_entropy_is_log_of_the_prefix_length_when_every_score_is_equal():
+    model = _model()
+    with torch.no_grad():
+        model.blocks[1].attn.q_proj.weight.zero_()  # every score 0, so each query spreads evenly over its prefix
+
+    health = block_health(model, _ids(length=4))
+
+    # Query i sees i + 1 keys uniformly: entropy ln(i + 1), averaged over the 4 positions (same in every head and row).
+    expected = (math.log(1) + math.log(2) + math.log(3) + math.log(4)) / 4
+    assert health["health/block_01/attention_entropy"] == pytest.approx(expected, rel=1e-5)
+
+
+def test_attention_entropy_matches_a_float64_reference_over_heads_and_shared_kv_heads():
+    model = _model()
+    ids = _ids()
+    seen: dict[str, torch.Tensor] = {}
+    attn = model.blocks[0].attn
+    attn.q_proj.register_forward_hook(lambda _m, _i, out: seen.__setitem__("q", out.detach()))
+    attn.k_proj.register_forward_hook(lambda _m, _i, out: seen.__setitem__("k", out.detach()))
+
+    health = block_health(model, ids)
+
+    b, t = ids.shape
+    head_dim = TINY.d_model // TINY.n_heads
+    q = seen["q"].double().view(b, t, TINY.n_heads, head_dim)
+    k = seen["k"].double().view(b, t, TINY.n_kv_heads, head_dim)
+    inv_freq = TINY.rope_theta ** (-torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim)
+
+    def rotate(vector: torch.Tensor, position: int) -> torch.Tensor:
+        angle = position * inv_freq
+        half = head_dim // 2
+        first, second = vector[:half], vector[half:]
+        return torch.cat((first * angle.cos() - second * angle.sin(), second * angle.cos() + first * angle.sin()))
+
+    entropies: list[float] = []
+    for row in range(b):
+        for head in range(TINY.n_heads):
+            kv_head = head // (TINY.n_heads // TINY.n_kv_heads)
+            for i in range(t):
+                scores = torch.stack(
+                    [
+                        rotate(q[row, i, head], i) @ rotate(k[row, j, kv_head], j) / math.sqrt(head_dim)
+                        for j in range(i + 1)
+                    ]
+                )
+                weights = scores.softmax(dim=0)
+                entropies.append(float(-(weights * weights.log()).sum()))
+    assert health["health/block_00/attention_entropy"] == pytest.approx(sum(entropies) / len(entropies), rel=1e-4)
+
+
+def test_projection_output_norms_match_hand_computed_values():
+    # One token x = (1, 1, 1, 1), norm 2. Its root-mean-square is 1, so ln1 and ln2 pass it through unchanged.
+    # q = 2x, k = x, v = 3x. A lone token attends only to itself, so the attention output is v and out_proj (the
+    # identity) gives 3x, norm 6. The stream becomes 4x, which ln2 maps back to x. The MLP gives
+    # w_down(silu(x) * x) = silu(1) * x, norm 2 silu(1).
+    config = ModelConfig(vocab_size=1, d_model=4, n_layers=1, n_heads=1, n_kv_heads=1, d_ff=4, rope_theta=10000.0)
+    model = _model(config)
+    block = model.blocks[0]
+    with torch.no_grad():
+        model.token_emb.weight.fill_(1.0)
+        block.attn.q_proj.weight.copy_(2 * torch.eye(4))
+        block.attn.k_proj.weight.copy_(torch.eye(4))
+        block.attn.v_proj.weight.copy_(3 * torch.eye(4))
+        block.attn.out_proj.weight.copy_(torch.eye(4))
+        block.mlp.w_gate.weight.copy_(torch.eye(4))
+        block.mlp.w_up.weight.copy_(torch.eye(4))
+        block.mlp.w_down.weight.copy_(torch.eye(4))
+
+    health = block_health(model, torch.tensor([[0]]))
+
+    assert health["health/block_00/q_proj_output_norm"] == pytest.approx(4.0, rel=1e-4)
+    assert health["health/block_00/k_proj_output_norm"] == pytest.approx(2.0, rel=1e-4)
+    assert health["health/block_00/v_proj_output_norm"] == pytest.approx(6.0, rel=1e-4)
+    assert health["health/block_00/out_proj_output_norm"] == pytest.approx(6.0, rel=1e-4)
+    assert health["health/block_00/w_down_output_norm"] == pytest.approx(2 / (1 + math.exp(-1.0)), rel=1e-4)
 
 
 def test_residual_and_final_norms_match_hand_computed_values():

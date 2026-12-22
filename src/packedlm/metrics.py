@@ -22,7 +22,21 @@ __all__ = ["block_health", "gradient_health"]
 # Matches the old analysis: a gate is inactive when its post-SiLU size stays below this at every probe token.
 INACTIVE_GATE_THRESHOLD = 1e-3
 
-_BLOCK_METRICS = ("residual_norm", "input_output_cosine", "inactive_gate_share", "max_attention_logit")
+_BLOCK_METRICS = (
+    "residual_norm",
+    "input_output_cosine",
+    "inactive_gate_share",
+    "max_attention_logit",
+    "attention_entropy",
+    "q_proj_output_norm",
+    "k_proj_output_norm",
+    "v_proj_output_norm",
+    "out_proj_output_norm",
+    "w_down_output_norm",
+)
+# The projections whose output size is tracked: the ones an NVIDIA survey found growing more than 2x in a run that
+# diverged (QKV, attention output, second FFN layer). Each maps to its slot in _BLOCK_METRICS.
+_PROJECTIONS = ("q_proj", "k_proj", "v_proj", "out_proj", "w_down")
 
 
 def _key(block: int, metric: str) -> str:
@@ -42,8 +56,9 @@ def _token_norm_mean(x: Tensor) -> Tensor:
     return x.float().pow(2).sum(dim=-1).sqrt().mean()
 
 
-def _max_attention_logit(block: Block, q: Tensor, k: Tensor) -> Tensor:
-    """Largest q.k / sqrt(head_dim) over heads and over positions with key <= query, RoPE applied as the model does."""
+def _attention_stats(block: Block, q: Tensor, k: Tensor) -> tuple[Tensor, Tensor]:
+    """The largest q.k / sqrt(head_dim) over heads and over positions with key <= query, and the mean entropy (in
+    nats) of the causal attention weights over rows, heads and queries, with RoPE applied as the model does."""
     attn = block.attn
     b, t = q.shape[0], q.shape[1]
     q_heads = q.float().view(b, t, attn.n_heads, attn.head_dim).transpose(1, 2)
@@ -53,15 +68,21 @@ def _max_attention_logit(block: Block, q: Tensor, k: Tensor) -> Tensor:
     k_heads = k_heads.repeat_interleave(attn.n_heads // attn.n_kv_heads, dim=1)
     future = ~torch.ones(t, t, dtype=torch.bool, device=q.device).tril()
     best = torch.full((), -math.inf, device=q.device)
+    entropy_sum = torch.zeros((), device=q.device)
     for row in range(b):  # one row at a time keeps the (heads, T, T) score tensor small
         scores = q_heads[row] @ k_heads[row].transpose(-1, -2) / math.sqrt(attn.head_dim)
-        best = torch.maximum(best, scores.masked_fill(future, -math.inf).amax())
-    return best
+        masked = scores.masked_fill(future, -math.inf)
+        best = torch.maximum(best, masked.amax())
+        # xlogy(p, p) = p ln p, and 0 for the masked p = 0, so the future positions add nothing.
+        weights = masked.softmax(dim=-1)
+        entropy_sum = entropy_sum - torch.xlogy(weights, weights).sum(dim=-1).mean()
+    return best, entropy_sum / b
 
 
 def block_health(model: Transformer, probe_ids: Tensor) -> dict[str, float]:
-    """Per-block residual norm, input/output cosine, inactive gate share and largest attention logit, plus the
-    final-norm output size, from one forward pass of ``probe_ids`` (batch, time).
+    """Per-block residual norm, input/output cosine, inactive gate share, largest attention logit, attention entropy
+    and the mean token norm of each projection in _PROJECTIONS, plus the final-norm output size, from one forward
+    pass of ``probe_ids`` (batch, time).
 
     Runs without gradients on the plain module (hooks added after ``torch.compile`` are not seen). Gradients,
     train/eval flags and RNG state are left as they were, and the hooks are removed even if the forward raises.
@@ -94,24 +115,32 @@ def block_health(model: Transformer, probe_ids: Tensor) -> dict[str, float]:
 
         def on_attn(_module: nn.Module, _args: tuple[Any, ...], _output: Tensor) -> None:
             with fp32():
-                slots[index][3] = _max_attention_logit(block, captured["q"], captured["k"])
+                slots[index][3], slots[index][4] = _attention_stats(block, captured["q"], captured["k"])
             captured.clear()
 
-        def on_q(_module: nn.Module, _args: tuple[Any, ...], output: Tensor) -> None:
-            captured["q"] = output
+        def watch_projection(name: str, layer: nn.Module) -> None:
+            slot = _BLOCK_METRICS.index(f"{name}_output_norm")
 
-        def on_k(_module: nn.Module, _args: tuple[Any, ...], output: Tensor) -> None:
-            captured["k"] = output
+            def on_projection(_module: nn.Module, _args: tuple[Any, ...], output: Tensor) -> None:
+                if name in ("q_proj", "k_proj"):
+                    captured[name[0]] = output
+                with fp32():
+                    slots[index][slot] = _token_norm_mean(output)
+
+            handles.append(layer.register_forward_hook(on_projection))
 
         handles.extend(
             [
                 block.register_forward_hook(on_block),
                 block.mlp.act.register_forward_hook(on_gate),
-                block.attn.q_proj.register_forward_hook(on_q),
-                block.attn.k_proj.register_forward_hook(on_k),
                 block.attn.register_forward_hook(on_attn),
             ]
         )
+        layers = {"q_proj": block.attn.q_proj, "k_proj": block.attn.k_proj, "v_proj": block.attn.v_proj}
+        layers |= {"out_proj": block.attn.out_proj, "w_down": block.mlp.w_down}
+        require(tuple(layers) == _PROJECTIONS, f"projection hooks {tuple(layers)} do not match {_PROJECTIONS}")
+        for name, layer in layers.items():
+            watch_projection(name, layer)
 
     def on_final(_module: nn.Module, _args: tuple[Any, ...], output: Tensor) -> None:
         with fp32():
