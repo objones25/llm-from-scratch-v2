@@ -238,6 +238,60 @@ def test_interrupted_run_equals_uninterrupted_run_bit_for_bit(inputs, tmp_path, 
     assert all(resumed_losses[step] == straight_losses[step] for step in resumed_losses)
 
 
+def test_resume_stays_bit_exact_with_validation_and_sampling_at_every_checkpoint(inputs, tmp_path, wandb_runs):
+    """The smoke stage validates and samples every 100 steps; neither may use or move any RNG the steps depend on."""
+    eval_options = dataclasses.replace(OPTIONS, checkpoint_every=2, validate_every=2, sample_every=2, sample_tokens=3)
+    quiet_options = dataclasses.replace(OPTIONS, checkpoint_every=2, validate_every=10**6, sample_every=10**6)
+    straight = _paths(inputs, tmp_path / "a")
+    broken = _paths(inputs, tmp_path / "b")
+    quiet = _paths(inputs, tmp_path / "c")
+
+    train(CFG, MODEL, straight, options=eval_options)
+    train(CFG, MODEL, broken, stop_after_step=4, options=eval_options)
+    train(CFG, MODEL, broken, options=eval_options)
+    train(CFG, MODEL, quiet, options=quiet_options)
+
+    whole, resumed, without = _weights(straight.checkpoints), _weights(broken.checkpoints), _weights(quiet.checkpoints)
+    assert all(torch.equal(whole[name], resumed[name]) for name in whole)
+    assert all(torch.equal(whole[name], without[name]) for name in whole)
+    straight_losses, resumed_losses = _losses(wandb_runs[0][1]), _losses(wandb_runs[2][1])
+    assert sorted(resumed_losses) == [5, 6]
+    assert all(resumed_losses[step] == straight_losses[step] for step in resumed_losses)
+
+
+def test_the_wandb_run_is_named_for_its_stage_and_untagged_unless_told_otherwise(inputs, tmp_path, wandb_runs):
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+
+    kwargs = wandb_runs[0][0]
+    assert (kwargs["name"], kwargs["tags"]) == ("pretrain", None)
+
+
+def test_a_smoke_run_gets_its_own_wandb_name_and_a_smoke_tag(inputs, tmp_path, wandb_runs):
+    options = dataclasses.replace(OPTIONS, wandb_name="smoke", wandb_tags=("smoke",))
+
+    train(CFG, MODEL, _paths(inputs, tmp_path), options=options)
+
+    kwargs = wandb_runs[0][0]
+    assert (kwargs["name"], kwargs["tags"]) == ("smoke", ["smoke"])
+
+
+def test_main_passes_the_wandb_name_and_tags_through(tmp_path, monkeypatch):
+    seen: list[RunOptions] = []
+
+    def fake_train(cfg: TrainConfig, model_cfg: ModelConfig, paths: TrainPaths, **kwargs: Any) -> Any:
+        seen.append(kwargs["options"])
+        return train_module.TrainState(2, 1.0, "h", "d", "r")
+
+    monkeypatch.setattr(train_module, "train", fake_train)
+    monkeypatch.setattr(train_module, "configure", lambda **_: {})
+    argv = ["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v"]
+
+    train_module.main(argv)
+    train_module.main([*argv, "--wandb-name", "smoke", "--wandb-tag", "smoke", "--wandb-tag", "gpu"])
+
+    assert [(o.wandb_name, o.wandb_tags) for o in seen] == [(None, ()), ("smoke", ("smoke", "gpu"))]
+
+
 def test_resumed_run_keeps_its_wandb_id(inputs, tmp_path, wandb_runs):
     paths = _paths(inputs, tmp_path)
 
@@ -428,7 +482,32 @@ def test_every_step_writes_one_json_log_record_with_the_numbers_the_smoke_stage_
     assert budget.step_losses(log_path.read_text().splitlines(), first=1, last=6) == {
         r["step"]: r["loss"] for r in steps
     }
-    assert budget.median_throughput(log_path.read_text().splitlines(), first=1, last=6) > 0
+    assert all(isinstance(r["timestamp"], str) for r in steps)  # the smoke stage times steps from these
+    assert budget.step_losses(log_path.read_text().splitlines(), first=1, last=6)
+
+
+def test_each_validation_logs_how_long_validation_and_sampling_took(inputs, tmp_path, wandb_runs):
+    log_path = tmp_path / "train.log.jsonl"
+    handler = logging.FileHandler(log_path)
+    handler.setFormatter(JSONFormatter())
+    step_logger = logging.getLogger("packedlm.train")
+    old_level = step_logger.level
+    step_logger.addHandler(handler)
+    step_logger.setLevel(logging.INFO)
+    options = dataclasses.replace(OPTIONS, validate_every=3, sample_every=2, sample_tokens=2)
+    try:
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=options)
+    finally:
+        step_logger.removeHandler(handler)
+        step_logger.setLevel(old_level)
+        handler.close()
+
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    evaluations = [r for r in records if r["message"] == "evaluation"]
+    assert [r["step"] for r in evaluations] == [2, 3, 4, 6]  # sampled at 2, 4, 6 and validated at 3, 6
+    by_step = {r["step"]: r for r in evaluations}
+    assert (by_step[2]["validate_s"], by_step[3]["sample_s"]) == (0.0, 0.0)
+    assert min(by_step[2]["sample_s"], by_step[3]["validate_s"], by_step[6]["validate_s"], by_step[6]["sample_s"]) > 0.0
 
 
 def test_health_validation_and_old_protocol_losses_are_logged_on_their_steps(inputs, tmp_path, wandb_runs):
@@ -726,7 +805,7 @@ def test_main_passes_require_cuda_through(tmp_path, monkeypatch):
     assert seen["options"].require_cuda is True
 
 
-def test_main_returns_nonzero_when_the_loss_is_not_finite(tmp_path, monkeypatch):
+def test_main_exits_3_when_the_loss_is_not_finite(tmp_path, monkeypatch):
     def fake_train(*args: Any, **kwargs: Any) -> Any:
         raise FloatingPointError("loss is not finite at step 9: nan")
 
@@ -735,7 +814,36 @@ def test_main_returns_nonzero_when_the_loss_is_not_finite(tmp_path, monkeypatch)
 
     code = train_module.main(["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v"])
 
-    assert code == 1
+    assert code == 3
+
+
+def test_main_gives_validation_and_sampling_the_design_interval_unless_told_otherwise(tmp_path, monkeypatch):
+    seen: list[RunOptions] = []
+
+    def fake_train(cfg: TrainConfig, model_cfg: ModelConfig, paths: TrainPaths, **kwargs: Any) -> Any:
+        seen.append(kwargs["options"])
+        return train_module.TrainState(2, 1.0, "h", "d", "r")
+
+    monkeypatch.setattr(train_module, "train", fake_train)
+    monkeypatch.setattr(train_module, "configure", lambda **_: {})
+    argv = ["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v"]
+
+    train_module.main(argv)
+    train_module.main([*argv, "--validate-every", "100", "--sample-every", "50"])
+
+    assert [(o.validate_every, o.sample_every) for o in seen] == [(500, 500), (100, 50)]
+
+
+@pytest.mark.parametrize("flag", ["--validate-every", "--sample-every"])
+@pytest.mark.parametrize("value", ["0", "-5"])
+def test_main_refuses_an_interval_below_one(tmp_path, monkeypatch, flag, value):
+    monkeypatch.setattr(train_module, "configure", lambda **_: {})
+    argv = ["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v", flag, value]
+
+    with pytest.raises(SystemExit) as stopped:
+        train_module.main(argv)
+
+    assert stopped.value.code == 2
 
 
 def test_main_sizes_an_sft_run_to_one_pass_over_the_data(tmp_path, monkeypatch):
@@ -1030,6 +1138,6 @@ def test_a_non_finite_stop_writes_one_traceback_to_the_log(inputs, tmp_path, wan
             ]
         )
 
-    assert code == 1
+    assert code == 3
     with_traceback = [r for r in caplog.records if r.exc_info and r.name == "packedlm.train"]
     assert len(with_traceback) == 1

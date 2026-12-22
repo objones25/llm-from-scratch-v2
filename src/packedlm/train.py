@@ -2,6 +2,7 @@
 
     python -m packedlm.train {pretrain,sft} --data DIR --checkpoints DIR --validation DIR [--init WEIGHTS_DIR]
         [--stop-after-step N] [--throughput-baseline TOKENS_PER_S] [--dollars-per-hour USD]
+        [--validate-every N] [--sample-every N] [--wandb-name NAME] [--wandb-tag TAG]...
 
 A batch is a pure function of the step (``BatchPlan.step``), so the loader thread only prefetches, and a run
 resumed from a checkpoint sees the same batches, weights, optimizer state and RNG state as one never stopped.
@@ -10,6 +11,9 @@ resumed from a checkpoint sees the same batches, weights, optimizer state and RN
 ``checkpoints`` is the run directory: it holds the checkpoints, ``samples.jsonl``, ``train.log.jsonl``, the
 exported ``final/`` weights and, once the last step is done, ``DONE.json``. A run directory with ``DONE.json``
 refuses to train again.
+
+Exit status of ``main``: 0 after a finished run or a SIGTERM stop, 3 after a non-finite loss or gradient (a restart
+would only repeat it, so ``scripts/pod_entry.sh`` does not restart on 3). Other errors raise, which exits 1.
 """
 
 import argparse
@@ -69,6 +73,8 @@ N_PROGRESS_PROMPTS = 8
 LOADER_POLL_S = 1.0
 LOADER_WAIT_S_MAX = 600  # polls of LOADER_POLL_S: a batch is a few memory-mapped reads, ten minutes means stuck
 LOADER_JOIN_S_MAX = 30
+EXIT_NON_FINITE = 3
+EVALUATION_INTERVAL_DEFAULT = 500  # steps between validations, and between sample generations
 
 
 class RunAlreadyFinished(Exception):
@@ -88,9 +94,9 @@ class RunOptions:
     """Intervals and optional inputs. The defaults are the design's: the fields exist so tests can shrink them."""
 
     checkpoint_every: int = 100
-    validate_every: int = 500
+    validate_every: int = EVALUATION_INTERVAL_DEFAULT
     health_every: int = 100
-    sample_every: int = 500
+    sample_every: int = EVALUATION_INTERVAL_DEFAULT
     probe_rows: int = 2
     sample_tokens: int = 64
     old_seq_len: int = 2048  # the old run's validation protocol
@@ -98,6 +104,10 @@ class RunOptions:
     throughput_baseline: float | None = None  # tokens per second from the smoke run
     dollars_per_hour: float | None = None
     require_cuda: bool = False  # a paid GPU run must not quietly fall back to the CPU
+    wandb_name: str | None = (
+        None  # default: the stage's name; the smoke run sets its own so it is never taken for pretraining
+    )
+    wandb_tags: tuple[str, ...] = ()
     tokenizer_path: Path = ARTIFACTS / "tokenizer.json"
     prompts_path: Path = ARTIFACTS / "progress_prompts.json"
 
@@ -505,15 +515,25 @@ class _Trainer:
         self.step = completed
         o = self.options
         improved = False
-        if completed % o.validate_every == 0 or completed == self.cfg.steps:
+        validated = completed % o.validate_every == 0 or completed == self.cfg.steps
+        sampled = completed % o.sample_every == 0
+        validate_s = sample_s = 0.0
+        if validated:
+            started_s = time.perf_counter()
             loss = self._validate(completed)
+            validate_s = time.perf_counter() - started_s
             improved = loss < self.best_val_loss
             if improved:
                 self.best_val_loss = loss
             if completed == self.cfg.steps:
                 self.final_val_loss = loss
-        if completed % o.sample_every == 0:
+        if sampled:
+            started_s = time.perf_counter()
             self._sample(completed)
+            sample_s = time.perf_counter() - started_s
+        if validated or sampled:
+            # The smoke stage projects the real run's validation cost from these (ruling R37).
+            logger.info("evaluation", extra={"step": completed, "validate_s": validate_s, "sample_s": sample_s})
         if completed % o.checkpoint_every == 0 or last or improved:
             self._save(is_best=improved)
 
@@ -648,7 +668,8 @@ def train(
     with start_run(
         project=WANDB_PROJECT,
         config=config,
-        name=cfg.stage,
+        name=options.wandb_name or cfg.stage,
+        tags=list(options.wandb_tags) or None,
         job_type=cfg.stage,
         run_id=trainer.run_id,
         resume="allow",
@@ -660,6 +681,13 @@ def train(
 
 
 # --- command line ----------------------------------------------------------------------------------------------
+
+
+def _interval(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {value}")
+    return value
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -675,6 +703,10 @@ def _build_parser() -> argparse.ArgumentParser:
         stage.add_argument("--throughput-baseline", type=float, default=None)
         stage.add_argument("--dollars-per-hour", type=float, default=None)
         stage.add_argument("--require-cuda", action="store_true", help="fail instead of training on the CPU")
+        stage.add_argument("--wandb-name", default=None, help="name of the W&B run (default: the stage)")
+        stage.add_argument("--wandb-tag", action="append", default=[], help="a W&B tag; repeatable")
+        stage.add_argument("--validate-every", type=_interval, default=EVALUATION_INTERVAL_DEFAULT)
+        stage.add_argument("--sample-every", type=_interval, default=EVALUATION_INTERVAL_DEFAULT)
     return parser
 
 
@@ -690,7 +722,7 @@ def _config_for(stage: str, data: Path) -> TrainConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """0 after a finished run or a SIGTERM stop; 1 after a non-finite loss. Other errors raise."""
+    """0 after a finished run or a SIGTERM stop; ``EXIT_NON_FINITE`` after a non-finite loss. Other errors raise."""
     args = _build_parser().parse_args(argv)
     args.checkpoints.mkdir(parents=True, exist_ok=True)
     configure(level="INFO", fmt="json", service="packedlm-train", log_file=str(args.checkpoints / "train.log.jsonl"))
@@ -698,6 +730,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         throughput_baseline=args.throughput_baseline,
         dollars_per_hour=args.dollars_per_hour,
         require_cuda=args.require_cuda,
+        wandb_name=args.wandb_name,
+        wandb_tags=tuple(args.wandb_tag),
+        validate_every=args.validate_every,
+        sample_every=args.sample_every,
     )
     paths = TrainPaths(data=args.data, checkpoints=args.checkpoints, validation=args.validation, init=args.init)
     try:
@@ -708,7 +744,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error(  # obs: allow LOG006 (the traceback was logged where it was raised, in _run_steps)
             "training stopped: non-finite value; the traceback is in the log above"
         )
-        return 1
+        return EXIT_NON_FINITE
     return 0
 
 

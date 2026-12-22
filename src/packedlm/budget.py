@@ -28,6 +28,8 @@ __all__ = [
     "BudgetError",
     "Launch",
     "NoHoursLeft",
+    "ResumeCheck",
+    "SmokeTiming",
     "adopt",
     "allowed_hours",
     "billing_total",
@@ -39,12 +41,12 @@ __all__ = [
     "finished_stages",
     "live_pod_ids",
     "main",
-    "median_throughput",
     "missing_secrets",
     "pod_body",
     "project_cost",
     "read_launches",
     "reconcile",
+    "smoke_timing",
     "step_losses",
 ]
 
@@ -456,9 +458,9 @@ def pod_body(
 # --- smoke --------------------------------------------------------------------------------------------------------
 
 
-def _step_records(lines: Sequence[str]) -> list[Mapping[str, Any]]:
-    """The JSON lines that say ``"message": "step"``. A log cut by ``kill -9`` can end in half a line, so only
-    the last line may fail to parse; a bad line anywhere else is an error."""
+def _step_records(lines: Sequence[str], message: str = "step") -> list[Mapping[str, Any]]:
+    """The JSON lines that say ``"message": "step"`` (or another ``message``). A log cut by ``kill -9`` can end
+    in half a line, so only the last line may fail to parse; a bad line anywhere else is an error."""
     records: list[Mapping[str, Any]] = []
     last = max((i for i, line in enumerate(lines) if line.strip()), default=-1)
     for index, line in enumerate(lines):
@@ -471,7 +473,7 @@ def _step_records(lines: Sequence[str]) -> list[Mapping[str, Any]]:
                 continue  # obs: allow LOG007 (the same torn tail)
             raise BudgetError(f"log line {index + 1} is not JSON: {error}") from error
         step = _as_dict(record)
-        if step is not None and step.get("message") == "step":
+        if step is not None and step.get("message") == message:
             records.append(step)
     return records
 
@@ -499,8 +501,23 @@ def step_losses(lines: Sequence[str], *, first: int, last: int) -> dict[int, flo
     return losses
 
 
-def check_resume(first_attempt: Sequence[str], second_attempt: Sequence[str], *, first: int, last: int) -> None:
-    """The resumed run must log the same losses as the run it replaced, exactly: resume is bit-exact."""
+RESUME_FIRST_STEP_REL_TOL = 1e-5  # the first resumed step runs the same kernels on the same state
+RESUME_LATER_ABS_TOL = 0.01  # CUDA's SDPA backward is not deterministic, so later steps drift in the last bits
+EVALS_PER_PRETRAIN = PRETRAIN_STEPS // 500  # validation and sampling run every 500 steps
+
+
+@dataclass(frozen=True)
+class ResumeCheck:
+    """How far the resumed run's losses were from the first run's: relative at the first step, absolute after."""
+
+    first_step_rel_diff: float
+    max_abs_diff: float
+
+
+def check_resume(first_attempt: Sequence[str], second_attempt: Sequence[str], *, first: int, last: int) -> ResumeCheck:
+    """The resumed run must continue from the checkpoint (its first record is step ``first``, none below it), the
+    loss at step ``first`` must agree within ``RESUME_FIRST_STEP_REL_TOL`` of the first run's, and steps after
+    it within ``RESUME_LATER_ABS_TOL``. Exact equality is only a CPU property (ruling R34). Returns the differences."""
     steps = [int(_number(r, "step")) for r in _step_records(second_attempt)]
     if not steps or steps[0] != first:
         raise BudgetError(
@@ -511,24 +528,76 @@ def check_resume(first_attempt: Sequence[str], second_attempt: Sequence[str], *,
         raise BudgetError(f"the resumed run logged a step below step {first}: it did not continue from the checkpoint")
     before = step_losses(first_attempt, first=first, last=last)
     after = step_losses(second_attempt, first=first, last=last)
-    for step in range(first, last + 1):
-        if before[step] != after[step]:
-            raise BudgetError(f"step {step}: loss {before[step]!r} before the kill, {after[step]!r} after the resume")
+    first_diff = abs(after[first] - before[first])
+    first_rel = first_diff / abs(before[first]) if before[first] != 0 else math.inf * (first_diff > 0)
+    if not first_rel <= RESUME_FIRST_STEP_REL_TOL:
+        raise BudgetError(
+            f"step {first}: loss {before[first]!r} before the kill, {after[first]!r} after the resume "
+            f"(relative difference {first_rel:.2e}, limit {RESUME_FIRST_STEP_REL_TOL:.0e})"
+        )
+    max_abs = 0.0
+    for step in range(first + 1, last + 1):
+        diff = abs(after[step] - before[step])
+        if not diff <= RESUME_LATER_ABS_TOL:  # also true for NaN
+            raise BudgetError(
+                f"step {step}: loss {before[step]!r} before the kill, {after[step]!r} after the resume "
+                f"(difference {diff:.3g}, limit {RESUME_LATER_ABS_TOL})"
+            )
+        max_abs = max(max_abs, diff)
+    return ResumeCheck(first_step_rel_diff=first_rel, max_abs_diff=max_abs)
 
 
-def median_throughput(lines: Sequence[str], *, first: int, last: int) -> float:
-    values = [_number(r, "tokens_per_s") for r in _step_records(lines) if first <= _number(r, "step") <= last]
-    if not values:
-        raise BudgetError(f"no throughput recorded for steps {first} to {last}")
-    return statistics.median(values)
+@dataclass(frozen=True)
+class SmokeTiming:
+    """Training speed with its checkpoint saves, and what one validation-plus-sampling costs (ruling R37)."""
+
+    tokens_per_s: float
+    eval_s_per_event: float
 
 
-def project_cost(tokens_per_s: float, committed_usd: float, price_usd_per_hour: float) -> tuple[float, float, float]:
+def _stamp(records: Sequence[Mapping[str, Any]], step: int) -> datetime:
+    for record in records:
+        if int(_number(record, "step")) == step:
+            text = record.get("timestamp")
+            if not isinstance(text, str):
+                raise BudgetError(f"the record of step {step} has no timestamp")
+            return _instant(text)
+    raise BudgetError(f"step {step} is missing from the log")
+
+
+def smoke_timing(lines: Sequence[str], *, first: int, last: int, tokens_per_step: int = TOKENS_PER_STEP) -> SmokeTiming:
+    """Throughput over steps ``first+1..last`` from the step records' timestamps, so a checkpoint save inside the
+    window slows it, as it will in the real run. The ``evaluation`` records (``validate_s`` and ``sample_s``) that
+    fall inside the window are taken out of the elapsed time and reported per event instead, because the real run
+    pays them every 500 steps, not every 100. At least one must be there: smoke has to run validation."""
+    if not 0 < first < last:
+        raise BudgetError(f"the timing window {first}..{last} is empty")
+    steps = _step_records(lines)
+    elapsed_s = (_stamp(steps, last) - _stamp(steps, first)).total_seconds()
+    # An evaluation after step N is logged between the records of steps N and N+1.
+    events = [e for e in _step_records(lines, "evaluation") if first <= int(_number(e, "step")) < last]
+    if not events:
+        raise BudgetError(f"no evaluation record for a step in {first}..{last - 1}: smoke did not run validation")
+    costs = [_number(e, "validate_s") + _number(e, "sample_s") for e in events]
+    train_s = elapsed_s - sum(costs)
+    if train_s <= 0:
+        raise BudgetError(f"steps {first + 1} to {last} took {elapsed_s:.1f} s, leaving no time left after evaluation")
+    return SmokeTiming(
+        tokens_per_s=(last - first) * tokens_per_step / train_s, eval_s_per_event=statistics.median(costs)
+    )
+
+
+def project_cost(
+    tokens_per_s: float, committed_usd: float, price_usd_per_hour: float, eval_s_per_event: float = 0.0
+) -> tuple[float, float, float]:
     """``(pretrain hours, SFT hours, total project dollars)`` if the rest of the project runs at ``tokens_per_s``.
+    Pretraining adds ``eval_s_per_event`` for each of its validation-and-sampling rounds (every 500 steps).
     SFT scales the design's estimate by how much slower or faster this machine is than the old run."""
     if not math.isfinite(tokens_per_s) or tokens_per_s <= 0:
         raise BudgetError(f"throughput must be above 0, got {tokens_per_s}")
-    pretrain_hours = PRETRAIN_STEPS * TOKENS_PER_STEP / tokens_per_s / 3600
+    if not math.isfinite(eval_s_per_event) or eval_s_per_event < 0:
+        raise BudgetError(f"evaluation time must be a finite number of at least 0, got {eval_s_per_event}")
+    pretrain_hours = (PRETRAIN_STEPS * TOKENS_PER_STEP / tokens_per_s + EVALS_PER_PRETRAIN * eval_s_per_event) / 3600
     sft_hours = OLD_RUN_SFT_HOURS * OLD_RUN_TOKENS_PER_S / tokens_per_s
     return pretrain_hours, sft_hours, committed_usd + (pretrain_hours + sft_hours) * price_usd_per_hour
 
@@ -536,7 +605,7 @@ def project_cost(tokens_per_s: float, committed_usd: float, price_usd_per_hour: 
 # --- command line -------------------------------------------------------------------------------------------------
 
 SMOKE_RESUME_STEPS = (101, 120)
-SMOKE_THROUGHPUT_STEPS = (21, 100)  # skips the first steps, which include compilation
+SMOKE_TIMING_STEPS = (20, 120)  # timed from the record of step 20 to that of step 120: skips compilation, holds a save
 
 
 def _text(path: str) -> str:
@@ -621,10 +690,11 @@ def _event_json(**fields: object) -> str:
 def _smoke_report(args: argparse.Namespace) -> str:
     result = _load(_text(args.result), "smoke result")
     throughput = _number(result, "throughput_tokens_per_s")
-    pretrain_hours, sft_hours, total = project_cost(throughput, float(args.committed), float(args.price))
+    eval_s = _number(result, "eval_seconds_per_event")
+    pretrain_hours, sft_hours, total = project_cost(throughput, float(args.committed), float(args.price), eval_s)
     limit = float(args.limit)
     report = (
-        f"smoke throughput: {throughput:,.0f} tokens/s\n"
+        f"smoke throughput: {throughput:,.0f} tokens/s, validation and sampling {eval_s:.1f} s per 500 steps\n"
         f"projected pretraining: {pretrain_hours:.1f} h, SFT: {sft_hours:.1f} h\n"
         f"projected total project cost: ${total:.2f} against a limit of ${limit:.2f}"
     )
@@ -635,9 +705,15 @@ def _smoke_report(args: argparse.Namespace) -> str:
 
 def _smoke_check(args: argparse.Namespace) -> str:
     first_log, second_log = _lines(args.first_log), _lines(args.second_log)
-    check_resume(first_log, second_log, first=SMOKE_RESUME_STEPS[0], last=SMOKE_RESUME_STEPS[1])
-    throughput = median_throughput(first_log, first=SMOKE_THROUGHPUT_STEPS[0], last=SMOKE_THROUGHPUT_STEPS[1])
-    text = _event_json(throughput_tokens_per_s=throughput, resume_losses_match=True)
+    resume = check_resume(first_log, second_log, first=SMOKE_RESUME_STEPS[0], last=SMOKE_RESUME_STEPS[1])
+    timing = smoke_timing(first_log, first=SMOKE_TIMING_STEPS[0], last=SMOKE_TIMING_STEPS[1])
+    text = _event_json(
+        throughput_tokens_per_s=timing.tokens_per_s,
+        eval_seconds_per_event=timing.eval_s_per_event,
+        resume_losses_match=True,
+        resume_step_101_rel_diff=resume.first_step_rel_diff,
+        resume_max_abs_diff_102_120=resume.max_abs_diff,
+    )
     with open(args.out, "w", encoding="utf-8") as handle:
         handle.write(text + "\n")
     return text

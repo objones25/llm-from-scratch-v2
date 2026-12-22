@@ -408,30 +408,136 @@ def test_the_same_step_logged_twice_with_different_losses_raises():
         budget.step_losses([_step(1, 1.0), _step(1, 2.0)], first=1, last=1)
 
 
-def test_a_resume_that_reproduces_the_losses_passes():
+def test_a_resume_that_reproduces_the_losses_passes_with_zero_differences():
     first = [_step(s, 3.0 - s / 100) for s in range(95, 121)]
     second = [_step(s, 3.0 - s / 100) for s in range(101, 121)]
 
-    assert budget.check_resume(first, second, first=101, last=120) is None
+    result = budget.check_resume(first, second, first=101, last=120)
+
+    assert result == budget.ResumeCheck(first_step_rel_diff=0.0, max_abs_diff=0.0)
 
 
-def test_a_resume_that_differs_in_one_loss_raises_and_names_the_step():
+def test_a_resume_that_differs_by_more_than_the_tolerance_raises_and_names_the_step():
     first = [_step(s, 3.0 - s / 100) for s in range(95, 121)]
-    second = [_step(s, 3.0 - s / 100 + (1e-6 if s == 110 else 0.0)) for s in range(101, 121)]
+    second = [_step(s, 3.0 - s / 100 + (0.02 if s == 110 else 0.0)) for s in range(101, 121)]
 
     with pytest.raises(BudgetError, match="step 110"):
         budget.check_resume(first, second, first=101, last=120)
 
 
-def test_throughput_is_the_median_over_the_steps_asked_for():
-    lines = [_step(s, 1.0, tokens_per_s=1000.0 * s) for s in range(1, 11)]
+def test_gpu_noise_after_the_first_resumed_step_passes_and_the_largest_difference_is_reported():
+    first = [_step(s, 3.0 - s / 100) for s in range(95, 121)]
+    noise = {101: 1e-7, 105: -0.004, 110: 0.0099}
+    second = [_step(s, 3.0 - s / 100 + noise.get(s, 0.0)) for s in range(101, 121)]
 
-    assert budget.median_throughput(lines, first=2, last=6) == pytest.approx(4000.0)
+    result = budget.check_resume(first, second, first=101, last=120)
+
+    assert result.max_abs_diff == pytest.approx(0.0099, abs=1e-9)
+    assert result.first_step_rel_diff == pytest.approx(1e-7 / (3.0 - 1.01), rel=1e-3)
 
 
-def test_throughput_with_no_steps_raises():
-    with pytest.raises(BudgetError, match="throughput"):
-        budget.median_throughput([_step(1, 1.0)], first=5, last=9)
+def test_a_difference_of_exactly_the_absolute_tolerance_passes_and_a_hair_over_fails():
+    first = [_step(s, 2.0) for s in range(95, 121)]
+
+    ok = [_step(s, 2.0 + (0.01 if s == 115 else 0.0)) for s in range(101, 121)]
+    over = [_step(s, 2.0 + (0.0101 if s == 115 else 0.0)) for s in range(101, 121)]
+
+    assert budget.check_resume(first, ok, first=101, last=120).max_abs_diff == pytest.approx(0.01)
+    with pytest.raises(BudgetError, match="step 115"):
+        budget.check_resume(first, over, first=101, last=120)
+
+
+def test_the_first_resumed_step_must_match_within_a_relative_1e_minus_5():
+    first = [_step(s, 3.0) for s in range(95, 121)]
+    close = [_step(s, 3.0 + (2e-5 if s == 101 else 0.0)) for s in range(101, 121)]  # 6.7e-6 relative
+    far = [_step(s, 3.0 + (4e-5 if s == 101 else 0.0)) for s in range(101, 121)]  # 1.3e-5 relative
+
+    assert budget.check_resume(first, close, first=101, last=120).first_step_rel_diff == pytest.approx(2e-5 / 3.0)
+    with pytest.raises(BudgetError, match="step 101"):
+        budget.check_resume(first, far, first=101, last=120)
+
+
+def test_a_step_101_mismatch_fails_even_though_it_is_inside_the_later_steps_absolute_tolerance():
+    first = [_step(s, 3.0) for s in range(95, 121)]
+    second = [_step(s, 3.0 + (0.005 if s == 101 else 0.0)) for s in range(101, 121)]
+
+    with pytest.raises(BudgetError, match="step 101"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+def _at(seconds: float) -> str:
+    return (datetime(2026, 12, 22, 12, 0, tzinfo=UTC) + timedelta(seconds=seconds)).isoformat(timespec="milliseconds")
+
+
+def _timed_step(step: int, seconds: float) -> str:
+    return json.dumps({"message": "step", "step": step, "loss": 1.0, "timestamp": _at(seconds)})
+
+
+def _evaluation(step: int, validate_s: float, sample_s: float) -> str:
+    return json.dumps({"message": "evaluation", "step": step, "validate_s": validate_s, "sample_s": sample_s})
+
+
+def _smoke_log(
+    *, step_s: float = 2.0, save_s: float = 3.0, validate_s: float = 7.0, sample_s: float = 3.0
+) -> list[str]:
+    """Steps 1 to 120 at ``step_s`` each; between step 100 and 101 a checkpoint save, a validation and samples."""
+    lines: list[str] = []
+    now = 0.0
+    for step in range(1, 121):
+        lines.append(_timed_step(step, now))
+        if step == 100:
+            lines.append(_evaluation(100, validate_s, sample_s))
+            now += save_s + validate_s + sample_s
+        now += step_s
+    return lines
+
+
+def test_smoke_throughput_counts_the_checkpoint_save_but_not_validation_or_sampling():
+    timing = budget.smoke_timing(_smoke_log(), first=20, last=120)
+
+    # steps 21..120: 100 steps of 2 s plus one 3 s save = 203 s; the 10 s of validation and sampling is taken out
+    assert timing.tokens_per_s == pytest.approx(100 * budget.TOKENS_PER_STEP / 203.0)
+    assert timing.eval_s_per_event == pytest.approx(10.0)
+
+
+def test_a_slower_save_lowers_the_measured_throughput():
+    fast = budget.smoke_timing(_smoke_log(save_s=1.0), first=20, last=120)
+    slow = budget.smoke_timing(_smoke_log(save_s=21.0), first=20, last=120)
+
+    assert slow.tokens_per_s < fast.tokens_per_s
+    assert slow.tokens_per_s == pytest.approx(100 * budget.TOKENS_PER_STEP / 221.0)
+
+
+def test_smoke_timing_needs_a_validation_event_in_the_window():
+    lines = [line for line in _smoke_log() if '"evaluation"' not in line]
+
+    with pytest.raises(BudgetError, match="evaluation"):
+        budget.smoke_timing(lines, first=20, last=120)
+
+
+def test_an_evaluation_after_the_last_step_is_not_part_of_the_window():
+    lines = [*_smoke_log(), _evaluation(120, 50.0, 50.0)]
+
+    assert budget.smoke_timing(lines, first=20, last=120).eval_s_per_event == pytest.approx(10.0)
+
+
+def test_smoke_timing_needs_a_timestamp_on_the_window_ends():
+    lines = [json.dumps({"message": "step", "step": s, "loss": 1.0}) for s in range(1, 121)]
+
+    with pytest.raises(BudgetError, match="timestamp"):
+        budget.smoke_timing([*lines, _evaluation(100, 1.0, 1.0)], first=20, last=120)
+
+
+def test_smoke_timing_with_the_window_end_missing_raises():
+    with pytest.raises(BudgetError, match="step 120"):
+        budget.smoke_timing(_smoke_log()[:-1], first=20, last=120)
+
+
+def test_smoke_timing_refuses_evaluation_longer_than_the_window():
+    lines = [line.replace('"validate_s": 7.0', '"validate_s": 5000.0') for line in _smoke_log()]
+
+    with pytest.raises(BudgetError, match="no time left"):
+        budget.smoke_timing(lines, first=20, last=120)
 
 
 def test_projection_at_the_old_runs_speed_matches_the_design_estimate():
@@ -456,6 +562,50 @@ def test_a_slower_machine_costs_more():
     _, _, slow = budget.project_cost(20000.0, 0.0, 2.0)
 
     assert slow == pytest.approx(2 * fast)
+
+
+def test_projection_adds_the_validation_and_sampling_time_of_every_500_steps():
+    base, _, _ = budget.project_cost(30000.0, 0.0, 2.0)
+    more, sft, total = budget.project_cost(30000.0, 0.0, 2.0, eval_s_per_event=36.0)
+
+    assert more == pytest.approx(base + 37 * 36.0 / 3600)  # 18,500 steps hold 37 evaluations
+    assert total == pytest.approx(2.0 * (more + sft))
+
+
+def test_smoke_check_writes_the_resume_differences_and_the_timing_to_the_result(tmp_path: Path):
+    first = tmp_path / "first.jsonl"
+    second = tmp_path / "second.jsonl"
+    out = tmp_path / "result.json"
+    log = _smoke_log()
+    first.write_text("\n".join(json.dumps({**json.loads(x), "loss": 2.0}) if '"step"' in x else x for x in log))
+    second.write_text("\n".join(_step(s, 2.0 + (0.003 if s == 110 else 0.0)) for s in range(101, 121)))
+
+    code = budget.main(["smoke-check", "--first-log", str(first), "--second-log", str(second), "--out", str(out)])
+
+    result = json.loads(out.read_text())
+    assert code == 0
+    assert result["resume_max_abs_diff_102_120"] == pytest.approx(0.003)
+    assert result["resume_step_101_rel_diff"] == 0.0
+    assert result["resume_losses_match"] is True
+    assert result["eval_seconds_per_event"] == pytest.approx(10.0)
+    assert result["throughput_tokens_per_s"] == pytest.approx(100 * budget.TOKENS_PER_STEP / 203.0)
+
+
+def test_smoke_report_includes_the_evaluation_time_in_the_projection(tmp_path: Path):
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"throughput_tokens_per_s": 30000.0, "eval_seconds_per_event": 36.0}))
+    argv = ["smoke-report", "--result", str(result), "--committed", "0", "--price", "2.0", "--limit", "1000"]
+
+    assert budget.main(argv) == 0
+
+
+def test_smoke_report_refuses_a_result_with_no_evaluation_time(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps({"throughput_tokens_per_s": 30000.0}))
+    argv = ["smoke-report", "--result", str(result), "--committed", "0", "--price", "2.0", "--limit", "1000"]
+
+    assert budget.main(argv) == 2
+    assert "eval_seconds_per_event" in capsys.readouterr().err
 
 
 def test_projection_rejects_zero_throughput():
@@ -714,7 +864,7 @@ def test_a_restart_from_step_one_is_not_a_resume_even_if_the_losses_agree():
 def test_a_resumed_log_that_starts_at_the_first_step_after_the_checkpoint_passes_and_one_step_late_does_not():
     first = [_step(s, 1.0) for s in range(1, 121)]
 
-    assert budget.check_resume(first, [_step(s, 1.0) for s in range(101, 121)], first=101, last=120) is None
+    assert budget.check_resume(first, [_step(s, 1.0) for s in range(101, 121)], first=101, last=120).max_abs_diff == 0.0
     with pytest.raises(BudgetError, match="first step record is 102, not 101"):
         budget.check_resume(first, [_step(s, 1.0) for s in range(102, 121)], first=101, last=120)
 
