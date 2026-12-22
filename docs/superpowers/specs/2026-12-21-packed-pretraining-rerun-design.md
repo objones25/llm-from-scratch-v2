@@ -130,7 +130,7 @@ W&B takes numbers. Standard `logging` takes events, as JSON lines on the volume.
 | When | Metrics |
 |---|---|
 | Every step (about 17 s) | loss, LR, gradient norm before clipping, tokens/s, step time, data wait, real-token share, peak GPU memory, estimated spend |
-| Every 100 steps | per block: gradient norm, update-to-weight ratio, residual-stream norm, input/output cosine, share of inactive MLP gates, largest attention logit; plus final-norm output size |
+| Every 100 steps | per block: gradient norm, update-to-weight ratio, residual-stream norm, input/output cosine, share of inactive MLP gates, largest attention logit, mean attention entropy, mean output norm of the q, k, v, attention-output and MLP down projections; plus final-norm output size |
 | Every 500 steps | packed validation loss, old-protocol validation loss, greedy answers to 8 fixed prompts |
 
 The run alerts and stops on a non-finite loss or gradient. It alerts and keeps going if throughput falls below 70% of the smoke-run value, or if an attention logit passes 1,000.
@@ -148,6 +148,8 @@ The saved answers feed a slider on the page that shows the model learning.
 | `pretrain` | Starts or resumes; same command both times | A100 |
 | `sft` | Starts or resumes from the pretrained weights | A100 |
 | `status`, `stop` | State, spend and last metrics; checkpoint, then terminate | none |
+
+Amendment, 2026-12-22: no A100 was free in the data centers with network volumes, so the launcher also accepts an H100 SXM (`PACKEDLM_GPU=h100`, $4.39/h). The training is unchanged (same model, data, batches, steps and schedule in bf16); speed, price and small run-to-run numeric differences are not. The run's GPU is recorded with the smoke result, and the dashboard must state it next to the old run's A100.
 
 - **Confirmation.** Every paid command prints its maximum cost and needs a typed confirmation at a terminal, so an agent cannot launch it.
 - **Spending cap.** Before each launch the script reads past spend for this project's pods from RunPod billing and refuses if it cannot. It then sets the pod's auto-terminate time from the money left.

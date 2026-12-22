@@ -1,0 +1,118 @@
+[project]
+name = "packedlm"
+version = "0.1.0"
+description = "Retrain a 479M language model on packed data and compare it with the original."
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "datasets==5.2.0",
+    "huggingface-hub==2.8.0",
+    "numpy==2.5.5",
+    "pyarrow==27.0.0",
+    "safetensors==0.8.0",
+    "tokenizers==1.0.0",
+    "torch==2.16.0",
+    "wandb==0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "hypothesis==6.177.1",
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "pytest-randomly==5.1.0",
+    "pytest-xdist==3.9.0",
+    "ruff==0.17.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+strict = true
+addopts = [
+    "--import-mode=importlib",
+    "-ra",
+    "--showlocals",
+    "--tb=short",
+    "--cov",
+    "--cov-branch",
+    "--cov-report=term-missing:skip-covered",
+    "--cov-report=xml",
+    "--cov-fail-under=80",
+    "-m", "not slow and not integration and not e2e and not gpu and not symbolic",
+]
+markers = [
+    "slow: takes more than ~1s; deselected by default",
+    "integration: crosses a process, service, or network boundary; deselected by default",
+    "e2e: full end-to-end workflow; deselected by default",
+    "gpu: requires CUDA; deselected by default",
+    "security: security regression test (path traversal, injection, input limits)",
+    "symbolic: runs Hypothesis with the CrossHair solver backend; deselected by default",
+]
+filterwarnings = ["error"]
+faulthandler_timeout = 120
+pythonpath = ["src"]
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+omit = ["*/tests/*", "*/__main__.py", "*/_version.py"]
+parallel = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+fail_under = 80
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+    "@(abc\\.)?abstractmethod",
+    "if __name__ == .__main__.:",
+    "class .*\\bProtocol\\):",
+    "\\.\\.\\.",
+]
+
+[tool.coverage.paths]
+source = ["src", "*/site-packages"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+# These scripts are vendored copies of third-party audit tools, kept byte-identical to their source; they are
+# not formatted or linted here so an update can be diffed against them.
+extend-exclude = [
+    "mutants",
+    "scripts/audit_tests.py",
+    "scripts/audit_negative_space.py",
+    "scripts/diff_guard.py",
+    "scripts/mutate_check.py",
+    "scripts/audit_observability.py",
+]
+
+[tool.ruff.lint]
+select = ["PT", "B", "S", "SIM", "RUF", "E", "F", "I", "UP", "ARG", "DTZ", "PGH004"]
+ignore = ["PT001", "PT023", "E501"]
+
+[tool.ruff.lint.flake8-pytest-style]
+parametrize-names-type = "tuple"
+parametrize-values-type = "list"
+parametrize-values-row-type = "tuple"
+raises-require-match-for = ["BaseException", "Exception", "ValueError", "OSError", "IOError", "socket.error"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**/*.py" = ["S101", "S311", "ARG001", "SIM105"]
+"**/test_*.py" = ["S101", "S311", "ARG001", "SIM105"]
+"**/conftest.py" = ["S101", "S311", "ARG001"]
+"**/scripts/*.py" = ["S603", "S607"]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+pythonVersion = "3.13"
+include = ["src"]
+extraPaths = ["src"]

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# A stand-in for uv for tests/pod_entry.bats. `uv run python -m packedlm.train` is a fake trainer that logs
+# "step" records, saves a checkpoint number every 100 steps, and can hang, fail or diverge on request.
+# bash-target: 3.2
+set -euo pipefail
+
+state=${FAKE_STATE:?FAKE_STATE must name the fake state folder}
+printf '%s\n' "$*" >>"$state/uv_calls.log"
+
+case ${1-} in
+  sync)
+    printf 'UV_PROJECT_ENVIRONMENT=%s UV_HTTP_TIMEOUT=%s\n' "${UV_PROJECT_ENVIRONMENT-}" "${UV_HTTP_TIMEOUT-}" >>"$state/sync_env.log"
+    fails_left=${FAKE_SYNC_FAILS:-0}
+    count=$(wc -l <"$state/sync_env.log" | tr -d ' ')
+    if ((count <= fails_left)); then
+      echo "error: Failed to download distribution due to network timeout" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  run) shift ;;
+  *) exit 64 ;;
+esac
+if [[ ${1-} == hf ]]; then # uv run hf download REPO --local-dir DIR
+  printf '%s\n' "$*" >>"$state/hf_calls.log"
+  if [[ -n ${FAKE_HF_FAIL-} ]]; then exit 1; fi
+  while (($# > 0)); do
+    if [[ $1 == --local-dir ]]; then mkdir -p "$2" && : >"$2/model.safetensors"; fi
+    shift
+  done
+  exit 0
+fi
+[[ ${1-} == python && ${2-} == -m ]] || exit 64
+module=$3
+shift 3
+case $module in
+  packedlm.budget) PYTHONPATH="$FAKE_SRC" exec "$PACKEDLM_PYTHON" -m packedlm.budget "$@" ;;
+  packedlm.prepare)
+    printf '%s\n' "$*" >>"$state/prepare_calls.log"
+    exit 0
+    ;;
+  packedlm.envcheck)
+    printf '%s\n' "$*" >>"$state/envcheck_calls.log"
+    if [[ -n ${FAKE_ENV_FAIL-} ]]; then
+      echo "envcheck: CUDA is not available" >&2; exit 1
+    fi
+    exit 0
+    ;;
+  packedlm.evaluate)
+    printf '%s\n' "$*" >>"$state/evaluate_calls.log"
+    if [[ -n ${FAKE_EVALUATE_FAIL_OUT-} && $* == *"/$FAKE_EVALUATE_FAIL_OUT"* ]]; then exit 1; fi
+    exit 0
+    ;;
+  packedlm.train) ;;
+  *)
+    printf 'fake uv: no fake for %s\n' "$module" >&2; exit 64
+    ;;
+esac
+
+printf '%s\n' "$*" >>"$state/train_calls.log"
+dir=''
+last=${FAKE_FINISH_AT:-5}
+finish=1
+while (($# > 0)); do
+  case $1 in
+    --checkpoints)
+      dir=$2; shift
+      ;;
+    --stop-after-step)
+      last=$2
+      finish=0; shift
+      ;;
+    *) ;;
+  esac
+  shift
+done
+mkdir -p "$dir"
+if [[ -n ${FAKE_TRAIN_FAIL-} ]]; then exit 1; fi
+if [[ -n ${FAKE_TRAIN_EXIT-} ]]; then exit "$FAKE_TRAIN_EXIT"; fi
+if [[ -n ${FAKE_REQUEST_STOP-} ]]; then
+  : >"${PACKEDLM_WORKSPACE:?}/stop.requested"; exit 0
+fi
+
+step=0
+if [[ -e $dir/checkpoint && -z ${FAKE_NO_RESUME-} ]]; then step=$(cat "$dir/checkpoint"); fi
+resumed=0
+if [[ -e $state/hung ]]; then resumed=1; fi
+# Step N is logged N seconds after the start, plus 10 s once step 100 is past (that is the validation and sampling
+# the "evaluation" record reports), so smoke's timing has a known answer: steps 21 to 120 take 100 s of training.
+# Every 100 steps it also leaves a checkpoint file and the pointer that names it, as CheckpointStore does.
+while ((step < last)); do
+  step=$((step + 1))
+  drift=0
+  if [[ -n ${FAKE_DIVERGE-} && $resumed == 1 ]]; then drift=1; fi
+  if [[ -n ${FAKE_DRIFT-} && $resumed == 1 && $step -gt 101 ]]; then drift=4; fi # GPU-like noise, in thousandths
+  milli=$((2000 + step % 1000 + drift))
+  suffix=''
+  if [[ -n ${FAKE_DIVERGE-} && $resumed == 1 ]]; then suffix=1; milli=$((2000 + step % 1000)); fi
+  seconds=$step
+  if ((step > 100)); then seconds=$((step + 10)); fi
+  printf '{"message": "step", "step": %d, "loss": %d.%03d%s, "tokens_per_s": 30000.0, "timestamp": "2026-12-22T00:%02d:%02d.000+00:00"}\n' "$step" $((milli / 1000)) $((milli % 1000)) "$suffix" $((seconds / 60)) $((seconds % 60)) >>"$dir/train.log.jsonl"
+  if ((step == 100)); then printf '{"message": "evaluation", "step": 100, "validate_s": 7.0, "sample_s": 3.0}\n' >>"$dir/train.log.jsonl"; fi
+  if ((step % 100 == 0)); then
+    printf '%s' "$step" >"$dir/checkpoint"
+    printf 'weights of step %d' "$step" >"$dir/step_$step.pt"
+    printf '{"file": "step_%d.pt", "sha256": "%s", "step": %d}' "$step" "${FAKE_SHA256:-b32be3dc6b47d2d294bd0d17b1440f7bbc5424f13b62fa360ee8b904ca4d296e}" "$step" >"$dir/latest.json"
+  fi
+  if [[ ${FAKE_HANG_AT-} == "$step" && ! -e $state/hung ]]; then
+    : >"$state/hung"
+    for _ in $(seq 1 600); do sleep 1; done # short sleeps, so a killed fake leaves no long-lived child
+  fi
+done
+if ((finish)); then printf '{"step": %d}' "$step" >"$dir/DONE.json"; fi
+exit 0

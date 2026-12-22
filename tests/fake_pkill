@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# A wrapper around pkill for tests/pod_entry.bats: records its arguments, then runs the real pkill, so the test can
+# check the pattern pod_entry.sh uses while the script's own cleanup still works.
+# bash-target: 3.2
+set -euo pipefail
+printf '%s\n' "$*" >>"${FAKE_STATE:?}/pkill_calls.log"
+exec "$(PATH=/usr/bin:/bin command -v pkill)" "$@"

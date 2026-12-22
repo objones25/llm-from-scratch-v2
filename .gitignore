@@ -16,6 +16,8 @@ __pycache__/
 .mypy_cache/
 .hypothesis/
 .coverage
+.coverage.*
+coverage.xml
 htmlcov/
 dist/
 
@@ -27,3 +29,6 @@ checkpoints/
 *.bin
 
 .DS_Store
+
+# Launcher record: pod ids and costs, local to this machine
+.launches.jsonl
