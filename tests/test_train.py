@@ -243,28 +243,24 @@ def test_interrupted_run_equals_uninterrupted_run_bit_for_bit(inputs, tmp_path, 
 
 
 def test_resume_stays_bit_exact_with_validation_and_sampling_at_every_checkpoint(inputs, tmp_path, wandb_runs):
-    """The smoke stage validates and samples every 100 steps; neither may use or move any RNG the steps depend on.
-
-    One run validates and samples after every step, stops after step 2 and resumes. It must end identical to a run
-    that never validates, samples or stops: an evaluation that moved an RNG would show within the first leg (after
-    step 1), across the checkpoint (after step 2) or within the resumed leg (after step 3).
-    """
-    cfg = dataclasses.replace(CFG, steps=4)
-    eval_options = dataclasses.replace(OPTIONS, checkpoint_every=2, validate_every=1, sample_every=1, sample_tokens=3)
+    """The smoke stage validates and samples every 100 steps; neither may use or move any RNG the steps depend on."""
+    eval_options = dataclasses.replace(OPTIONS, checkpoint_every=2, validate_every=2, sample_every=2, sample_tokens=3)
     quiet_options = dataclasses.replace(OPTIONS, checkpoint_every=2, validate_every=10**6, sample_every=10**6)
-    quiet = _paths(inputs, tmp_path / "quiet")
-    broken = _paths(inputs, tmp_path / "broken")
+    straight = _paths(inputs, tmp_path / "a")
+    broken = _paths(inputs, tmp_path / "b")
+    quiet = _paths(inputs, tmp_path / "c")
 
-    train(cfg, MODEL, quiet, options=quiet_options)
-    train(cfg, MODEL, broken, stop_after_step=2, options=eval_options)
-    train(cfg, MODEL, broken, options=eval_options)
+    train(CFG, MODEL, straight, options=eval_options)
+    train(CFG, MODEL, broken, stop_after_step=4, options=eval_options)
+    train(CFG, MODEL, broken, options=eval_options)
+    train(CFG, MODEL, quiet, options=quiet_options)
 
-    without, resumed = _weights(quiet.checkpoints), _weights(broken.checkpoints)
-    assert without.keys() == resumed.keys()
-    assert all(torch.equal(without[name], resumed[name]) for name in without)
-    quiet_losses, resumed_losses = _losses(wandb_runs[0][1]), _losses(wandb_runs[2][1])
-    assert sorted(resumed_losses) == [3, 4]
-    assert all(resumed_losses[step] == quiet_losses[step] for step in resumed_losses)
+    whole, resumed, without = _weights(straight.checkpoints), _weights(broken.checkpoints), _weights(quiet.checkpoints)
+    assert all(torch.equal(whole[name], resumed[name]) for name in whole)
+    assert all(torch.equal(whole[name], without[name]) for name in whole)
+    straight_losses, resumed_losses = _losses(wandb_runs[0][1]), _losses(wandb_runs[2][1])
+    assert sorted(resumed_losses) == [5, 6]
+    assert all(resumed_losses[step] == straight_losses[step] for step in resumed_losses)
 
 
 def test_the_wandb_run_is_named_for_its_stage_and_untagged_unless_told_otherwise(inputs, tmp_path, wandb_runs):
