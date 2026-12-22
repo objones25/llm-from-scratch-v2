@@ -2,6 +2,8 @@
 name = "packedlm"
 version = "0.1.0"
 description = "Retrain a 479M language model on packed data and compare it with the original."
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "datasets==5.2.0",
