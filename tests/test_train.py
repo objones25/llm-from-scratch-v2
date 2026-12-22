@@ -506,7 +506,8 @@ def test_each_validation_logs_how_long_validation_and_sampling_took(inputs, tmp_
     evaluations = [r for r in records if r["message"] == "evaluation"]
     assert [r["step"] for r in evaluations] == [2, 3, 4, 6]  # sampled at 2, 4, 6 and validated at 3, 6
     by_step = {r["step"]: r for r in evaluations}
-    assert (by_step[2]["validate_s"], by_step[3]["sample_s"]) == (0.0, 0.0)
+    assert by_step[2]["validate_s"] == pytest.approx(0.0)
+    assert by_step[3]["sample_s"] == pytest.approx(0.0)
     assert min(by_step[2]["sample_s"], by_step[3]["validate_s"], by_step[6]["validate_s"], by_step[6]["sample_s"]) > 0.0
 
 
