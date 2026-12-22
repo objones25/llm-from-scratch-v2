@@ -50,11 +50,11 @@ Add `--dry-run` before any command to print what it would create and its maximum
 | Command | What it does | Machine | Maximum cost on an untouched budget |
 |---|---|---|---|
 | `secrets` | Stores `WANDB_API_KEY` and `HF_TOKEN` from `.env` as RunPod secrets with the same names. Pods read them as `{{ RUNPOD_SECRET_<name> }}`. A secret that already exists is left alone. | none | $0 |
-| `prepare` | Creates the 60 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
-| `smoke` | 200 pretraining steps with a forced crash and resume; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
+| `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
+| `smoke` | 200 pretraining steps with a forced crash and resume and with validation and sampling every 100 steps; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
 | `pretrain` | Starts or resumes pretraining. Needs a recorded smoke result, which supplies the throughput alert baseline. | A100 SXM, up to 95 h | $208.05 |
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |
-| `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, then scores the pretrained and SFT weights. | A100 SXM, up to 2 h | $4.38 |
+| `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, scores the pretrained weights, then scores the SFT weights and the old checkpoint as chat models. | A100 SXM, up to 2 h | $4.38 |
 | `status` | Prints the cap, committed spend, running pods, which stages are finished and the smoke throughput. | none | $0 |
 | `stop` | Asks each running pod for a checkpoint (SIGTERM to training), waits, then terminates it. | none | $0 |
 | `delete-volume` | Deletes the network volume and everything on it. | none | $0 |
@@ -69,8 +69,9 @@ so a script or an agent cannot launch a pod. `delete-volume` asks you to type th
 ## The spending cap
 
 The project's cap is $250 in total (success criterion 5 in the design). The launcher's own limit for pods is
-$240: it holds $10 back for the network volume's storage, which the design puts at about $5.40 a month (60 GB at
-$0.09/GB), so the volume can run for the better part of two months without the total passing $250. Spend that
+$240: it holds $10 back for the network volume's storage. The volume is 80 GB, about $7.20 a month at the design's
+$0.09/GB (the design's 60 GB, $5.40 a month, was raised by ruling R35 because two stages' checkpoints and the data
+did not leave room), so the reserve covers about 1.4 months without the total passing $250. Spend that
 shows up in billing (pods and volume) always counts against the full $250.
 
 Before each launch it checks that the two RunPod secrets the pod reads (`WANDB_API_KEY`, `HF_TOKEN`) exist, so
@@ -135,12 +136,36 @@ itself, so a failed pod does not keep billing.
 
 ## What smoke checks
 
-`smoke` trains 200 steps of pretraining in `/workspace/runs/smoke`, separate from the real checkpoints. When step
-120 appears in the training log, the pod kills the process with `kill -9`. Checkpoints are written every 100
-steps, so training resumes from step 100. The pod then requires that the losses logged for steps 101 to 120 in the
-resumed run equal the first run's exactly. It records the median tokens per second over steps 21 to 100.
+`smoke` trains 200 steps of pretraining in `/workspace/runs/smoke`, separate from the real checkpoints, with
+validation (both validation losses) and sample generation every 100 steps instead of every 500, so the GPU runs
+`packed_loss`, `old_protocol_loss` and `generate_greedy` once before pretraining. Its W&B run is named `smoke` and
+tagged `smoke`. When step 120 appears in the training log, the pod kills the process with `kill -9`. Checkpoints are
+written every 100 steps, so training resumes from step 100. The pod then checks the resumed run's losses against the
+first run's for steps 101 to 120:
 
-The launcher reads the result from the running pod, deletes the pod, and prints the throughput, the projected
+- step 101 must agree within 1e-5 relative, which also shows the run restarted from the step-100 checkpoint;
+- steps 102 to 120 must agree within 0.01 absolute. CUDA's attention backward is not deterministic, so the losses
+  drift in the last bits after the first resumed step; exact equality is a CPU property, tested in
+  `tests/test_train.py`. A resume bug that moves the loss by less than 0.01 would pass this check.
+
+The first resumed step record must be step 101, and none may be below it. The result file records both
+differences (`resume_step_101_rel_diff`, `resume_max_abs_diff_102_120`).
+
+Throughput comes from the `timestamp` of the step records, from step 20 to step 120. That window holds one
+checkpoint save, which the real run also pays, and the validation and sampling of step 100, which are taken out
+using the `evaluation` log record (`validate_s` and `sample_s`). The measured time of one validation plus sampling
+(`eval_seconds_per_event` in the result) is added to the pretraining projection 37 times, once per 500 steps
+of the 18,500.
+
+When the result is written, the pod deletes the smoke checkpoints (`step_*.pt`, `latest.json`, `best.json`); the
+logs and `result.json` stay. Nothing is deleted if the check failed.
+
+The launcher reads the result from the running pod with `POST /v2/pods/{id}/exec` (`cat` of `result.json`; the
+endpoint, its request body and its answer fields `stdout`, `exitCode` and `timedOut` are in RunPod's OpenAPI document,
+`https://api.runpod.io/v2/openapi.json`, read 2026-12-21). It keeps polling while the answer is 409 (the container
+is not up yet), 503 (exec busy), no answer, or `exitCode` is not 0 (the file is not there yet). Any other answer
+(400, 401, 403, 413, 422, 5xx, a 200 with no `exitCode`) deletes the pod at once, and a 404 means the pod is already
+gone. When the poll limit passes it deletes the pod too. After a result, it deletes the pod, and prints the throughput, the projected
 pretraining and SFT hours, and the projected total project cost (committed spend plus the rest of the project at
 the measured speed and $2.19/h). It exits non-zero and records nothing when the projection is above $235, which
 would leave too little for restarts. In that case stop and decide before running `pretrain`. A within-limit result
@@ -149,7 +174,9 @@ is saved in `.launches.jsonl`, and `pretrain` passes its throughput to training 
 ## Resuming after a crash
 
 - Inside a pod, `pod_entry.sh` restarts training from the latest checkpoint at most 3 times. After that, or after
-  a failure in install or data preparation, it deletes the pod.
+  a failure in install or data preparation, it deletes the pod. Training exits with status 3 after a non-finite
+  loss or gradient (it also sends a W&B alert); that is not restarted, because the same checkpoint and batches
+  would repeat it. The pod is deleted and the last good checkpoint stays on the volume.
 - If the pod disappears for any reason, run the same command again (`scripts/launch.sh pretrain`). The pod uses
   the same volume, resumes from the newest verified checkpoint and runs the same command. A rerun is limited by
   the money left, so a resumed stage may get fewer hours than the first launch.
@@ -164,7 +191,9 @@ is saved in `.launches.jsonl`, and `pretrain` passes its throughput to training 
   sees on every run, and stops with an error if a delete fails, so it retries until the pod is gone.
 
 `status` shows spend and which stages are finished. `stop` is for ending a run on purpose: it saves a
-checkpoint, then terminates the pod; run the stage command again to continue. `delete-volume` is the only way
+checkpoint, then terminates the pod (a pod that is already gone, a 404 on the delete, counts as terminated); run
+the stage command again to continue. The pod exits with status 4 after a stop, so a failed self-delete is recorded
+as `stopped`, never `finished`. `delete-volume` is the only way
 the launcher removes data, and it asks for the volume name.
 
 One case is ambiguous: RunPod's `stopAt` stop can also leave an EXITED pod. `pod_entry.sh` stops training before
@@ -173,12 +202,29 @@ that and exits 1, so a clean exit code 0 should mean a finished stage, but this 
 line in `.launches.jsonl` and rerun the command. Do not delete any `launch` or `intent` line: those lines are
 where a pod's cost comes from, and the cap depends on them.
 
+To void an intent that stays in the record after you have checked that no pod was made (`status` lists no
+`packedlm-<stage>` pod and the RunPod console shows none), append one line that names its `intent_id` (a field of
+the `intent` line you are voiding). The launcher's own helper prints the exact line:
+
+```
+PYTHONPATH=src .venv/bin/python -m packedlm.budget void-event --intent-id ID >> .launches.jsonl
+```
+
+It prints `{"event": "intent_void", "intent_id": "ID"}`. An `intent_void` for an id with no waiting intent
+(a wrong id, or one a `launch` line already replaced) makes every later command fail with "intent_void for an
+unknown intent"; if you appended a wrong one, remove that last line.
+
 ## Where things are
 
 - `.launches.jsonl` (repository root, ignored by git): one JSON line per launch, outcome and smoke result. It holds
   pod ids, times and costs, and no credentials.
 - On the volume under `/workspace`: `repo/`, `data/`, `runs/{smoke,pretrain,sft}/` (checkpoints, `train.log.jsonl`,
   `DONE.json`, exported `final/` weights), `logs/` (one pod log per launch), `stages/<stage>.done` (success markers), `old-v1/` and `eval/`.
+- Checkpoints are cleaned up to fit the 80 GB volume. `runs/smoke` loses its checkpoints once `result.json` is
+  written. After pretraining writes `DONE.json` and `final/`, `runs/pretrain` keeps `final/`, the newest checkpoint
+  (the file `latest.json` names, and only if its sha256 matches the pointer), the logs, the samples and `DONE.json`;
+  the other `step_*.pt` files and `best.json` are deleted. If `DONE.json`, `final/` or the digest is missing,
+  nothing is deleted. SFT keeps its checkpoints.
 
 ## Settings read from the environment
 
@@ -211,7 +257,10 @@ made the upload; a mismatch deletes the pod) and the new base weights with `pyth
 --dtype fp32|bf16`. That mode computes only the old run's validation loss. It writes
 `old-protocol-old-fp32.json`, `old-protocol-old-bf16.json`, `old-protocol-new-fp32.json` and
 `old-protocol-new-bf16.json`, each recording the value, dtype, device, batch size and autocast setting. `bf16`
-means autocast on CUDA and is refused on a CPU. `base.json` and `chat.json` are the full evaluations.
+means autocast on CUDA and is refused on a CPU. `base.json` and `chat.json` are the full evaluations of the new
+pretrained and SFT weights. `chat-old.json` is the same chat evaluation (benchmarks, SmolTalk loss and the comparison
+prompts, the same command line) of the weights in `/workspace/old-v1`. This repository does not record whether those
+weights are the old model before or after its chat tuning, so `chat-old.json` scores whatever they are.
 
 ## Not finished
 
