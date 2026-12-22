@@ -278,10 +278,6 @@ def pytest_configure(config: pytest.Config) -> None:
             torch.are_deterministic_algorithms_enabled(),
             warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
         )
-        # Under pytest-xdist every worker would otherwise start one torch thread per core: -n auto on 14 cores
-        # ran 196 threads on 14 cores, and timing-budget and Hypothesis-deadline failures followed at random.
-        if os.environ.get("PYTEST_XDIST_WORKER"):
-            torch.set_num_threads(1)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
