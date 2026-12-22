@@ -23,7 +23,7 @@ setup() {
   export PACKEDLM_POLL_SECONDS=0.1
   PACKEDLM_DEADLINE_EPOCH=$(($(date +%s) + 3600))
   export PACKEDLM_DEADLINE_EPOCH
-  export PACKEDLM_SMOKE_RESULT_WAIT_S=0
+  export PACKEDLM_SMOKE_RESULT_WAIT_S=0 PACKEDLM_SYNC_RETRY_S=0
   export RUNPOD_POD_ID=pod-x RUNPOD_API_KEY=podkey-sentinel-9
   cd "$BATS_TEST_TMPDIR"
 }
@@ -417,4 +417,29 @@ pretrain_checkpoints() { # three checkpoints, the newest named by latest.json wi
   [ "$status" -eq 1 ]
   [[ $output == *"evaluate chat (old) failed"* ]]
   [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+}
+
+@test "the environment is installed off the network volume, with a long download timeout" {
+  pod_entry prepare
+  [ "$status" -eq 0 ]
+  read -r venv timeout <"$FAKE_STATE/sync_env.log"
+  [[ $venv == UV_PROJECT_ENVIRONMENT=/* ]]
+  [[ $venv != "UV_PROJECT_ENVIRONMENT=$WORKSPACE"* ]]
+  [ "$timeout" = "UV_HTTP_TIMEOUT=300" ]
+}
+
+@test "a failed package install is retried, and the stage goes on once it succeeds" {
+  FAKE_SYNC_FAILS=2 pod_entry prepare
+  [ "$status" -eq 0 ]
+  [ "$(wc -l <"$FAKE_STATE/sync_env.log" | tr -d ' ')" -eq 3 ]
+  [ -s "$FAKE_STATE/prepare_calls.log" ]
+}
+
+@test "after three failed installs the pod fails with the real reason, not a lock mismatch" {
+  FAKE_SYNC_FAILS=3 pod_entry prepare
+  [ "$status" -eq 1 ]
+  [ "$(wc -l <"$FAKE_STATE/sync_env.log" | tr -d ' ')" -eq 3 ]
+  [[ $output == *"could not install the locked packages after 3 attempts"* ]]
+  [[ $output != *"does not match"* ]]
+  [ ! -e "$FAKE_STATE/prepare_calls.log" ]
 }

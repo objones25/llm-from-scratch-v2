@@ -15,6 +15,13 @@ set -Eeuo pipefail
 readonly MAX_RESTARTS=3
 readonly DEADLINE_MARGIN_S=600 # before the pod's stop time: SIGTERM so training saves a checkpoint, with time to spare
 readonly UV_VERSION=0.13.7
+readonly SYNC_ATTEMPTS=3
+readonly SYNC_RETRY_S=${PACKEDLM_SYNC_RETRY_S:-30}
+# The environment lives on the pod's own disk, not the network volume: unpacking about 3 GB of CUDA wheels onto the
+# network volume was slow enough that uv's 30 s download timeout ran out (first prepare launch, 2026-12-22). Every
+# `uv run` below reads these, so they are exported once here.
+export UV_PROJECT_ENVIRONMENT=${PACKEDLM_VENV_DIR:-/root/packedlm-venv}
+export UV_HTTP_TIMEOUT=300
 readonly SMOKE_KILL_STEP=120
 readonly SMOKE_STEPS=200
 readonly SMOKE_EVAL_EVERY=100 # validation and sampling during smoke, so the GPU runs them once before pretraining
@@ -129,7 +136,14 @@ supervise() {
 
 install_project() {
   python -m pip install --quiet "uv==$UV_VERSION" || fail "could not install uv"
-  uv sync --locked || fail "uv sync --locked failed; uv.lock does not match pyproject.toml or is unreadable"
+  local attempt=0
+  while ((attempt < SYNC_ATTEMPTS)); do
+    attempt=$((attempt + 1))
+    if uv sync --locked; then return 0; fi
+    log "uv sync --locked failed (attempt $attempt of $SYNC_ATTEMPTS); the uv output above says why"
+    if ((attempt < SYNC_ATTEMPTS)); then sleep "$SYNC_RETRY_S"; fi
+  done
+  fail "could not install the locked packages after $SYNC_ATTEMPTS attempts; the uv output above says why"
 }
 
 # Before any paid GPU work: the installed torch is the locked one, and one CUDA GPU is visible.

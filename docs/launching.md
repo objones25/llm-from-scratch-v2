@@ -134,7 +134,11 @@ The pod starts from a pinned public image and installs the exact commit; there i
 The tag list came from `https://hub.docker.com/v2/repositories/runpod/pytorch/tags` and the digest was confirmed
 on 2026-12-21 from the registry's `Docker-Content-Digest` header for that tag. RunPod publishes no torch 2.16 tag
 (the newest is torch 2.15.0). That does not matter, because the pod does not use the image's torch: it runs
-`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`.
+`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`. The environment
+goes on the pod's own disk (`/root/packedlm-venv`), not the network volume: the first prepare launch put it on
+the volume, and unpacking about 3 GB of wheels there ran past uv's 30 s download timeout. The pod also raises
+that timeout to 300 s and tries the install 3 times, 30 s apart, before it fails. Each pod installs afresh, which
+takes a few minutes.
 
 The image supplies the operating system and the driver-side CUDA. As the start command checks, it must also supply
 git and curl. `cu1320` is the same CUDA generation as the locked libraries. GPU pods ask for hosts with CUDA 13.0
@@ -252,7 +256,8 @@ On your machine (`scripts/launch.sh`):
 Set by the launcher on the pod (do not set these yourself): `PACKEDLM_STAGE`, `PACKEDLM_COMMIT`,
 `PACKEDLM_REPO_URL`, `PACKEDLM_DEADLINE_EPOCH`, `PACKEDLM_DOLLARS_PER_HOUR` (GPU stages) and
 `PACKEDLM_THROUGHPUT_BASELINE` (pretrain). `scripts/pod_entry.sh` also reads `PACKEDLM_WORKSPACE` (default
-`/workspace`), `PACKEDLM_POLL_SECONDS` (default 5) and `PACKEDLM_SMOKE_RESULT_WAIT_S` (default 1200, how long the
+`/workspace`), `PACKEDLM_POLL_SECONDS` (default 5), `PACKEDLM_SYNC_RETRY_S` (default 30, seconds between install attempts), `PACKEDLM_VENV_DIR` (default
+`/root/packedlm-venv`) and `PACKEDLM_SMOKE_RESULT_WAIT_S` (default 1200, how long the
 smoke pod waits for the launcher to read its result).
 
 ## Evaluate stage outputs

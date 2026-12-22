@@ -8,7 +8,16 @@ state=${FAKE_STATE:?FAKE_STATE must name the fake state folder}
 printf '%s\n' "$*" >>"$state/uv_calls.log"
 
 case ${1-} in
-  sync) exit 0 ;;
+  sync)
+    printf 'UV_PROJECT_ENVIRONMENT=%s UV_HTTP_TIMEOUT=%s\n' "${UV_PROJECT_ENVIRONMENT-}" "${UV_HTTP_TIMEOUT-}" >>"$state/sync_env.log"
+    fails_left=${FAKE_SYNC_FAILS:-0}
+    count=$(wc -l <"$state/sync_env.log" | tr -d ' ')
+    if ((count <= fails_left)); then
+      echo "error: Failed to download distribution due to network timeout" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
   run) shift ;;
   *) exit 64 ;;
 esac
