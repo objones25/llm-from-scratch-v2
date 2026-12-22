@@ -753,6 +753,17 @@ def test_a_voided_intent_stops_counting():
     assert budget.read_launches([_intent(), _event(event="intent_void", intent_id="i1")]) == []
 
 
+def test_the_void_event_command_prints_the_line_that_docs_launching_tells_you_to_append(
+    capsys: pytest.CaptureFixture[str],
+):
+    intent = json.loads(_intent())
+    assert budget.main(["void-event", "--intent-id", intent["intent_id"]]) == 0
+    line = capsys.readouterr().out.strip()
+
+    assert json.loads(line) == {"event": "intent_void", "intent_id": intent["intent_id"]}
+    assert budget.read_launches([_intent(), line]) == []
+
+
 def test_voiding_an_unknown_intent_raises():
     with pytest.raises(BudgetError, match="unknown intent"):
         budget.read_launches([_event(event="intent_void", intent_id="nope")])

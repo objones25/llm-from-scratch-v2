@@ -101,6 +101,21 @@ def test_pretraining_learning_rate_matches_the_old_formula_exactly(step):
     assert learning_rate(step, PRETRAIN_CONFIG) == expected
 
 
+@pytest.mark.parametrize(
+    ("step", "old_value"),
+    [
+        (0, 1.4999999999999998e-06),
+        (199, 0.0003),
+        (9_350, 0.00016499999999999997),
+        (18_499, 3.0000001989304826e-05),
+    ],
+)
+def test_pretraining_learning_rate_equals_values_computed_by_the_old_repos_get_lr(step, old_value):
+    # Values printed by the old repo's get_lr (llmtrain/training/train.py), extracted by AST and run on its
+    # defaults: lr 3e-4, min_lr 3e-5, warmup_steps 200, max_steps 18500. Nothing here imports the old repo.
+    assert learning_rate(step, PRETRAIN_CONFIG) == pytest.approx(old_value, rel=1e-12)
+
+
 def test_last_step_learning_rate_is_just_above_the_floor():
     last = learning_rate(18_499, PRETRAIN_CONFIG)
     assert 3e-5 < last < 3e-5 + 1e-9
