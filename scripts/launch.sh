@@ -378,7 +378,7 @@ launch_stage() {
   code=$(api POST v2/pods "$tmpdir/created.json" "$body") || code=000
   case $code in
     2??) ;;
-    *) recover_create "$stage" "$intent_id" "$code" "RunPod answered ${code}" ;;
+    *) recover_create "$stage" "$intent_id" "$code" "RunPod answered ${code}: $(head -c 500 "$tmpdir/created.json" 2>/dev/null || true)" ;;
   esac
   pod_id=$(py json-field id <"$tmpdir/created.json") || recover_create "$stage" "$intent_id" "$code" "the answer has no pod id"
   pod_cost=$(py json-field cost <"$tmpdir/created.json") || pod_cost=''

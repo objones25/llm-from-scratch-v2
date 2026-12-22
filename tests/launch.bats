@@ -446,6 +446,14 @@ record_launch() { # record_launch POD_ID STAGE
   [[ $output == *"committed: \$0.00"* ]]
 }
 
+@test "a refused create prints RunPod's reason" {
+  record_smoke
+  printf '400' >"$FAKE_STATE/create_error"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *'RunPod answered 400: {"error": "refused"}'* ]]
+}
+
 @test "a pod that appears later for an unanswered request is recorded by the next run" {
   record_smoke
   : >"$FAKE_STATE/create_timeout"
