@@ -28,7 +28,8 @@ setup() {
   cd "$BATS_TEST_TMPDIR"
 }
 
-pod_entry() { # pod_entry STAGE
+pod_entry() { # pod_entry STAGE; later stages find prepared data unless NO_PREPARED_DATA is set
+  if [[ $1 != prepare && -z ${NO_PREPARED_DATA-} ]]; then mkdir -p "$WORKSPACE/stages" && : >"$WORKSPACE/stages/prepare.done"; fi
   PACKEDLM_STAGE=$1 run /bin/bash "$PROJECT/scripts/pod_entry.sh"
 }
 
@@ -62,11 +63,11 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
 }
 
-@test "a finished stage deletes its own pod, and a rerun does not train again" {
+@test "a finished stage exits 0 and leaves its pod for launch.sh to record, and a rerun does not train again" {
   pod_entry pretrain
   [ "$status" -eq 0 ]
   [ "$(train_runs)" -eq 1 ]
-  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+  [[ $(calls) != *"DELETE /v2/pods/pod-x"* ]]
   [ -e "$WORKSPACE/runs/pretrain/DONE.json" ]
   [ -e "$WORKSPACE/stages/pretrain.done" ]
   : >"$FAKE_STATE/calls.log"
@@ -74,14 +75,14 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   [ "$status" -eq 0 ]
   [ "$(train_runs)" -eq 1 ]
   [[ $output == *"already finished"* ]]
-  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+  [[ $(calls) != *"DELETE /v2/pods/pod-x"* ]]
 }
 
-@test "a finished stage whose delete fails still exits 0, so RunPod reports a clean exit" {
-  printf '/v2/pods/pod-x' >"$FAKE_STATE/fail_path"
-  pod_entry pretrain
+@test "a finished prepare stage makes no delete request, so its clean exit reaches launch.sh" {
+  pod_entry prepare
   [ "$status" -eq 0 ]
-  [[ $output == *"delete request failed"* ]]
+  [ -e "$WORKSPACE/stages/prepare.done" ]
+  [[ $(calls) != *"DELETE"* ]]
 }
 
 @test "smoke leaves its pod for launch.sh to delete after reading the result" {
@@ -467,4 +468,12 @@ pretrain_checkpoints() { # three checkpoints, the newest named by latest.json wi
   [ "$status" -eq 1 ]
   [[ $output == *"huggingface.co downloads at 2.0 MB/s, below the 10 MB/s minimum"* ]]
   [ ! -e "$FAKE_STATE/sync_env.log" ]
+}
+
+@test "a GPU stage fails before installing anything when the volume has no prepared data" {
+  NO_PREPARED_DATA=1 pod_entry smoke
+  [ "$status" -eq 1 ]
+  [[ $output == *"no prepared data on this volume (stages/prepare.done is missing)"* ]]
+  [ ! -e "$FAKE_STATE/sync_env.log" ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
 }

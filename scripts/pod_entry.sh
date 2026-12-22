@@ -2,11 +2,10 @@
 #
 # pod_entry.sh: runs inside the RunPod pod, started by scripts/launch.sh from the exact pushed commit.
 # Installs from uv.lock, checks torch and the GPU, runs one stage, restarts training at most 3 times (never after a
-# non-finite loss, which train exits with 3), keeps logs on the volume, and deletes the pod when it fails and when
-# it succeeds (smoke excepted: launch.sh reads the result, then deletes it). If the delete on success fails, the
-# script exits 0, RunPod reports the stopped pod with exit code 0 (restart policy NEVER), and launch.sh records the
-# stage as finished and deletes the pod. A stop asked for with `launch.sh stop` exits 4, so a failed delete there
-# is never mistaken for a finished stage.
+# non-finite loss, which train exits with 3), keeps logs on the volume, and deletes the pod when it fails. On success
+# it exits 0 without deleting: RunPod keeps the stopped pod with exit code 0 (restart policy NEVER), and launch.sh
+# records the stage as finished and deletes the pod (smoke: launch.sh reads the result, then deletes it). A stop
+# asked for with `launch.sh stop` exits 4, so it is never mistaken for a finished stage.
 # bash-target: 3.2
 
 # shellcheck disable=SC2310,SC2312 # every command whose failure matters is checked explicitly (|| die / || fail), so set -e is a backstop here, not the plan
@@ -335,8 +334,10 @@ main() {
   log "starting from commit ${PACKEDLM_COMMIT:-unknown}, $((deadline_epoch - started_s)) s until the pod's stop time"
   if [[ $stage != smoke && -e $workspace/stages/$stage.done ]]; then
     log "stage $stage already finished on this volume; nothing to do"
-    delete_self
     exit 0
+  fi
+  if [[ $stage != prepare && ! -e $workspace/stages/prepare.done ]]; then
+    fail "no prepared data on this volume (stages/prepare.done is missing); run 'launch.sh prepare' first"
   fi
   check_download_speed
   install_project
@@ -357,10 +358,9 @@ main() {
     *) fail "unknown stage $stage" ;;
   esac
   log "done"
-  if [[ $stage != smoke ]]; then
-    : >"$workspace/stages/$stage.done"
-    delete_self # if this fails the script still exits 0, and RunPod reports a clean exit for launch.sh to find
-  fi
+  # The pod is not deleted here: it exits 0 and RunPod keeps it stopped, so launch.sh can see the clean exit,
+  # record the stage as finished and delete the pod. A pod that deleted itself could only be recorded as gone.
+  if [[ $stage != smoke ]]; then : >"$workspace/stages/$stage.done"; fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

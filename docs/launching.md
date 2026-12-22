@@ -198,11 +198,11 @@ is saved in `.launches.jsonl`, and `pretrain` passes its throughput to training 
 - If the pod disappears for any reason, run the same command again (`scripts/launch.sh pretrain`). The pod uses
   the same volume, resumes from the newest verified checkpoint and runs the same command. A rerun is limited by
   the money left, so a resumed stage may get fewer hours than the first launch.
-- When a stage succeeds, `pod_entry.sh` writes `/workspace/stages/<stage>.done` on the volume and deletes its own
-  pod. A pod that is gone is recorded as `gone`, not `finished`, so the launcher can launch the stage again. That
-  is harmless: the pod sees the marker, says so and deletes itself within a minute or two.
-- If that delete fails, the script exits 0 and RunPod keeps a stopped (EXITED) pod. The launcher calls a stage
-  finished only for an EXITED pod whose `restarts.lastExitCode` is the integer 0. RunPod documents that field as
+- When a stage succeeds, `pod_entry.sh` writes `/workspace/stages/<stage>.done` on the volume and exits 0 without
+  deleting the pod. RunPod keeps it stopped (EXITED), which costs only its disk until the next `status` or launch
+  deletes it. A failed stage deletes its own pod at once. Stages after `prepare` fail within a minute, before
+  installing anything, if `stages/prepare.done` is missing.
+- The launcher calls a stage finished only for an EXITED pod whose `restarts.lastExitCode` is the integer 0. RunPod documents that field as
   the exit code of the container's most recent exit
   (`https://api.runpod.io/v2/openapi.json`, schema `PodRestarts`, read 2026-12-21). An EXITED pod with any other
   value, or none, is recorded as `stopped` and the stage can be run again. The launcher deletes every EXITED pod it
