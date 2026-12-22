@@ -6,16 +6,22 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 
 ## Prerequisites
 
-- macOS or Linux with bash 3.2 or later, `git` and `curl`. The launcher needs them on your machine. The pod needs
-  them too (it clones the repository with `git` and deletes itself with `curl`): the first thing the pod's start
-  command does is check that both exist, and it deletes the pod if either is missing. I have not confirmed that
-  the pinned image includes them; the first real launch will show.
+- Your machine: macOS or Linux with bash 3.2 or later, `git` and `curl`.
+- The pod: it also needs `git` (to clone the repository) and `curl` (to delete itself). The first thing the pod's
+  start command does is check that both exist, and it deletes the pod if either is missing. Whether the pinned
+  image includes them is not confirmed; the first real launch will show.
 - The project environment: run `uv sync --locked` once. The launcher uses `.venv/bin/python` (Python 3.11 or
   later; the project pins 3.13). Set `PACKEDLM_PYTHON` to use another interpreter.
-- A `.env` file in the repository root, copied from `.env.example`, with these variable names filled in:
-  `RUNPOD_API_KEY`, `WANDB_API_KEY`, `HF_TOKEN`. The launcher reads the file as `NAME=value` lines and never
-  runs it as a script. The file is ignored by git. The key must be allowed to create pods and volumes, read
-  billing and write secrets (RunPod documents the `secrets:write` scope for the last; the others were not checked).
+- A `.env` file in the repository root, copied from `.env.example`. The launcher reads it as `NAME=value` lines
+  and never runs it as a script. Git ignores the file. It needs three variables:
+  - `RUNPOD_API_KEY`: a RunPod API key that can create pods and network volumes, read billing and write
+    secrets. RunPod documents the `secrets:write` scope on its
+    [update-a-secret page](https://docs.runpod.io/api-reference-v2/account/update-a-secret) (read 2026-12-21);
+    the scopes for pods, volumes and billing were not checked.
+  - `WANDB_API_KEY`: a Weights & Biases API key. The launcher stores it as a RunPod secret and the pod uses it to
+    log runs.
+  - `HF_TOKEN`: a Hugging Face access token. The launcher stores it as a RunPod secret and the pod uses it for
+    Hugging Face downloads. The minimum token scope was not checked.
 - `PACKEDLM_DATA_CENTER`: the RunPod data center id for the network volume. It is only read when `prepare` has to
   create the volume. Once the volume exists, pods use the volume's own data center.
 - A commit that is pushed to a public https remote. The pod clones the repository without credentials, so
@@ -24,9 +30,8 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 - `runpodctl` is not used. Version 3.2.0 has no flag for a pod stop time (`pod create --help` is saved in
   `tests/fixtures/runpodctl/`), so the launcher calls the RunPod REST API v2 with `curl`, which has `stopAt`.
   The API key and request bodies go to `curl` on standard input, so they never appear in the process list.
-  Using REST with `curl` in place of `runpodctl pod create` was accepted on the project's review (ruling R33)
-  because every pod must have a stop time. The tests use `tests/fake_curl` (the original plan called it
-  `fake_runpodctl`).
+  REST with `curl` replaces `runpodctl pod create` because every pod must have a stop time. The tests use
+  `tests/fake_curl`.
 
 ## Stage order
 
@@ -69,11 +74,13 @@ $0.09/GB), so the volume can run for the better part of two months without the t
 shows up in billing (pods and volume) always counts against the full $250.
 
 Before each launch it checks that the two RunPod secrets the pod reads (`WANDB_API_KEY`, `HF_TOKEN`) exist, so
-a missing one fails before any money is committed. It also reads RunPod billing for pods and for network volumes since 2026-12-21, and refuses if
-either cannot be read. It then adds the maximum cost of every earlier launch that billing has not yet seen to
-the end. Billing is assumed to lag by 2 hours, a figure that has not been checked against a real account. A launch
-is therefore counted at its maximum until billing reaches the end of its allowed window or the moment the
-launcher saw the pod end. This can overstate spend and does not understate it.
+a missing one fails before any money is committed. It also reads RunPod billing for pods and for network volumes
+since 2026-12-21, and refuses if either cannot be read. It then adds the maximum cost of every earlier launch that
+billing has not yet seen.
+
+Billing is assumed to lag by 2 hours, a figure that has not been checked against a real account. A launch is
+therefore counted at its maximum until billing reaches the end of its allowed window, or until the launcher saw
+the pod end. This can overstate spend and does not understate it.
 
 The launch is written down before the pod is requested. The launcher appends an `intent` line to
 `.launches.jsonl` (stage, maximum cost, stop time), then asks RunPod for the pod, then adds a `launch` line with
@@ -116,10 +123,11 @@ The pod starts from a pinned public image and installs the exact commit; there i
 The tag list came from `https://hub.docker.com/v2/repositories/runpod/pytorch/tags` and the digest was confirmed
 on 2026-12-21 from the registry's `Docker-Content-Digest` header for that tag. RunPod publishes no torch 2.16 tag
 (the newest is torch 2.15.0). That does not matter, because the pod does not use the image's torch: it runs
-`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`. The image supplies
-the operating system and the driver-side CUDA (and, as the start command checks, must supply git and curl), and `cu1320` is the same CUDA generation as the locked
-libraries. GPU pods ask for hosts with CUDA 13.0 or newer. The launcher refuses any image reference that does not
-end in a full sha256 digest.
+`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`.
+
+The image supplies the operating system and the driver-side CUDA. As the start command checks, it must also supply
+git and curl. `cu1320` is the same CUDA generation as the locked libraries. GPU pods ask for hosts with CUDA 13.0
+or newer. The launcher refuses any image reference that does not end in a full sha256 digest.
 
 On start the pod runs a short command that clones the repository into `/workspace/repo`, checks out the commit the
 launcher recorded, and runs `scripts/pod_entry.sh`. If anything before the stage finishes fails, the pod deletes
@@ -193,7 +201,7 @@ smoke pod waits for the launcher to read its result).
 
 ## Evaluate stage outputs
 
-All under `/workspace/eval/` on the volume. The cross-check (ruling R28) scores the old checkpoint
+All under `/workspace/eval/` on the volume. The cross-check scores the old checkpoint
 (`/workspace/old-v1`, downloaded on first use from the Hugging Face repo `objones25/llm-from-scratch-479m-v1` at
 revision `1e2c0c569025b34ba7a386dd7aafd6f749644a23`, only `config.json`, `model.safetensors` and `tokenizer.json`;
 the file `.revision` records the revision, and on every run, including when the folder already exists, the pod
@@ -217,11 +225,13 @@ means autocast on CUDA and is refused on a CPU. `base.json` and `chat.json` are 
 ## Tests
 
 ```
+bash -n scripts/launch.sh scripts/pod_entry.sh
+shellcheck scripts/launch.sh scripts/pod_entry.sh
+shfmt -d -i 2 -ci -bn scripts/launch.sh scripts/pod_entry.sh
 /bin/bash "$(command -v bats)" tests/launch.bats tests/pod_entry.bats
 uv run pytest tests/test_budget.py
-scripts/check.sh --target 3.2 --platform macos scripts/launch.sh scripts/pod_entry.sh
 ```
 
-`check.sh` is the checker in the bash-scripting skill. The bats suites run under the system bash 3.2 with fake
+The scripts target bash 3.2, the version on stock macOS, so run bats under `/bin/bash` there. The bats suites use fake
 `curl`, `uv`, `sha256sum` and `pkill` (`tests/fake_curl`, `tests/fake_uv`, `tests/fake_sha256sum`,
 `tests/fake_pkill`) and need no network or credentials.

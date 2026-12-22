@@ -84,8 +84,8 @@ source = ["src", "*/site-packages"]
 [tool.ruff]
 target-version = "py313"
 line-length = 120
-# The skill scripts are third-party copies kept byte-identical to the skill; they are not
-# formatted or linted here so a skill update can be diffed against them.
+# These scripts are vendored copies of third-party audit tools, kept byte-identical to their source; they are
+# not formatted or linted here so an update can be diffed against them.
 extend-exclude = [
     "mutants",
     "scripts/audit_tests.py",

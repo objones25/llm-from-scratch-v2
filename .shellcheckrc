@@ -1,4 +1,4 @@
-# Default ShellCheck config for this skill. Copy to your repo root as .shellcheckrc.
+# ShellCheck config for scripts/launch.sh and scripts/pod_entry.sh.
 # ShellCheck uses the first .shellcheckrc found walking up from each script.
 # No shell= line on purpose: ShellCheck picks the dialect from each file's shebang, so
 # #!/bin/sh scripts still get bashism warnings (SC3xxx).
