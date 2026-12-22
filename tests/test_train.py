@@ -12,12 +12,14 @@ import torch
 import wandb
 from safetensors.torch import load_file
 
+from packedlm import budget
 from packedlm import train as train_module
 from packedlm.batches import BatchPlan
 from packedlm.checks import CheckFailed
 from packedlm.config import ModelConfig
 from packedlm.convert import export_weights
 from packedlm.model import Transformer
+from packedlm.obslog.json_formatter import JSONFormatter
 from packedlm.optim import TrainConfig
 from packedlm.shards import PRETRAIN, SFT, ShardWriter, TokenStore
 from packedlm.train import (
@@ -398,6 +400,37 @@ def test_every_step_logs_the_metrics_in_the_design_table(inputs, tmp_path, wandb
     assert per_step[0]["train/lr"] == pytest.approx(1e-2)
 
 
+def test_every_step_writes_one_json_log_record_with_the_numbers_the_smoke_stage_reads(inputs, tmp_path, wandb_runs):
+    log_path = tmp_path / "train.log.jsonl"
+    handler = logging.FileHandler(log_path)
+    handler.setFormatter(JSONFormatter())
+    step_logger = logging.getLogger("packedlm.train")
+    old_level = step_logger.level
+    step_logger.addHandler(handler)
+    step_logger.setLevel(logging.INFO)
+    try:
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
+    finally:
+        step_logger.removeHandler(handler)
+        step_logger.setLevel(old_level)
+        handler.close()
+
+    records = [json.loads(line) for line in log_path.read_text().splitlines()]
+    steps = [r for r in records if r["message"] == "step"]
+    assert [r["step"] for r in steps] == [1, 2, 3, 4, 5, 6]
+    wandb_steps = [m for m in wandb_runs[0][1].logged if "train/loss" in m]
+    for record, logged in zip(steps, wandb_steps, strict=True):
+        assert record["loss"] == logged["train/loss"]
+        assert record["tokens_per_s"] == logged["train/tokens_per_s"]
+        assert {"lr", "grad_norm", "step_time_s", "data_wait_s"} <= set(record)
+        assert record["level"] == "INFO"
+    # the launcher's smoke stage reads exactly these lines
+    assert budget.step_losses(log_path.read_text().splitlines(), first=1, last=6) == {
+        r["step"]: r["loss"] for r in steps
+    }
+    assert budget.median_throughput(log_path.read_text().splitlines(), first=1, last=6) > 0
+
+
 def test_health_validation_and_old_protocol_losses_are_logged_on_their_steps(inputs, tmp_path, wandb_runs):
     train(CFG, MODEL, _paths(inputs, tmp_path), options=OPTIONS)
 
@@ -646,6 +679,25 @@ def test_main_returns_zero_after_a_clean_stop_and_passes_the_arguments_through(t
     assert seen["options"].throughput_baseline == pytest.approx(100.5)
     assert seen["options"].dollars_per_hour == pytest.approx(2.19)
     assert seen["paths"] == TrainPaths(Path("d"), tmp_path / "c", Path("v"), None)
+
+
+def test_main_sends_the_json_log_to_train_log_jsonl_in_the_run_folder(tmp_path, monkeypatch):
+    configured: dict[str, Any] = {}
+
+    def fake_configure(**kwargs: Any) -> dict[str, Any]:
+        configured.update(kwargs)
+        return {}
+
+    def fake_train(*_args: Any, **_kwargs: Any) -> Any:
+        return train_module.TrainState(2, 1.0, "h", "d", "r")
+
+    monkeypatch.setattr(train_module, "train", fake_train)
+    monkeypatch.setattr(train_module, "configure", fake_configure)
+
+    train_module.main(["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v"])
+
+    assert (configured["fmt"], configured["level"]) == ("json", "INFO")
+    assert configured["log_file"] == str(tmp_path / "c" / "train.log.jsonl")
 
 
 def test_main_returns_nonzero_when_the_loss_is_not_finite(tmp_path, monkeypatch):

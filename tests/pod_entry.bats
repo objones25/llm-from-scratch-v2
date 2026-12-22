@@ -115,3 +115,32 @@ calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
   [ "$status" -eq 1 ]
   [[ $output == *"unknown stage"* ]]
 }
+
+@test "evaluate checks the old protocol on the old and new base weights at batch 32 in fp32 and bf16" {
+  pod_entry evaluate
+  [ "$status" -eq 0 ]
+  [[ $(cat "$FAKE_STATE/hf_calls.log") == *"hf download objones25/llm-from-scratch-479m-v1 --local-dir $WORKSPACE/old-v1"* ]]
+  for dtype in fp32 bf16; do
+    grep -qF -- "--weights $WORKSPACE/old-v1 --out $WORKSPACE/eval/old-protocol-old-$dtype.json --kind base --validation $WORKSPACE/data/validation --old-protocol --batch-size 32 --dtype $dtype" "$FAKE_STATE/evaluate_calls.log"
+    grep -qF -- "--weights $WORKSPACE/runs/pretrain/final --out $WORKSPACE/eval/old-protocol-new-$dtype.json --kind base --validation $WORKSPACE/data/validation --old-protocol --batch-size 32 --dtype $dtype" "$FAKE_STATE/evaluate_calls.log"
+  done
+  [ "$(grep -c -- '--old-protocol' "$FAKE_STATE/evaluate_calls.log")" -eq 4 ]
+  grep -qF -- "--kind chat" "$FAKE_STATE/evaluate_calls.log"
+  grep -qF -- "--weights $WORKSPACE/runs/pretrain/final --out $WORKSPACE/eval/base.json --kind base" "$FAKE_STATE/evaluate_calls.log"
+}
+
+@test "evaluate does not download the old weights again when they are on the volume" {
+  mkdir -p "$WORKSPACE/old-v1"
+  : >"$WORKSPACE/old-v1/model.safetensors"
+  pod_entry evaluate
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_STATE/hf_calls.log" ]
+}
+
+@test "evaluate fails and deletes the pod when the old weights cannot be downloaded" {
+  FAKE_HF_FAIL=1 pod_entry evaluate
+  [ "$status" -eq 1 ]
+  [[ $output == *"could not download the old weights"* ]]
+  [ ! -e "$FAKE_STATE/evaluate_calls.log" ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+}

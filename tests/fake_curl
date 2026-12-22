@@ -9,8 +9,12 @@ out=''
 want_code=0
 while (($# > 0)); do
   case $1 in
-    -o | --output) out=$2; shift ;;
-    -w | --write-out) want_code=1; shift ;;
+    -o | --output)
+      out=$2; shift
+      ;;
+    -w | --write-out)
+      want_code=1; shift
+      ;;
     *) ;;
   esac
   shift
@@ -35,18 +39,32 @@ case "$method $path" in
   "GET /v2/network-volumes") reply=$(cat "$state/volumes.json") ;;
   "GET /v2/billing/pods") reply=$(cat "$state/billing_pods.json") ;;
   "GET /v2/billing/network-volumes") reply=$(cat "$state/billing_volumes.json") ;;
-  "POST /v2/pods") code=201; reply=$(cat "$state/created_pod.json") ;;
-  "POST /v2/network-volumes") code=201; reply='{"id": "vol-new", "name": "packedlm-v2", "size": 60, "dataCenter": "US-1", "type": "STANDARD"}' ;;
+  "POST /v2/pods")
+    code=201
+    reply=$(cat "$state/created_pod.json")
+    ;;
+  "POST /v2/network-volumes")
+    code=201
+    reply='{"id": "vol-new", "name": "packedlm-v2", "size": 60, "dataCenter": "US-1", "type": "STANDARD"}'
+    ;;
   "POST /v2/account/secrets")
     if [[ -e $state/secret_exists ]]; then code=409; else code=201; fi
     reply='{"id": "s1"}'
     ;;
   "POST /v2/pods/"*/exec) reply=$(cat "$state/exec.json") ;;
   "POST /v2/pods/"*/action) ;;
-  "DELETE /v2/pods/"* | "DELETE /v2/network-volumes/"*) code=204; reply='' ;;
-  *) printf 'fake curl: no route for %s %s\n' "$method" "$path" >&2; exit 6 ;;
+  "DELETE /v2/pods/"* | "DELETE /v2/network-volumes/"*)
+    code=204
+    reply=''
+    ;;
+  *)
+    printf 'fake curl: no route for %s %s\n' "$method" "$path" >&2; exit 6
+    ;;
 esac
-if [[ -e $state/fail_path && $path == "$(cat "$state/fail_path")" ]]; then code=500; reply='{"error": "boom"}'; fi
+if [[ -e $state/fail_path && $path == "$(cat "$state/fail_path")" ]]; then
+  code=500
+  reply='{"error": "boom"}'
+fi
 
 if [[ -n $out ]]; then printf '%s' "$reply" >"$out"; else printf '%s' "$reply"; fi
 if ((want_code)); then printf '%s' "$code"; fi

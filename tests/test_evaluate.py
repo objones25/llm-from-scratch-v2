@@ -843,6 +843,94 @@ def test_main_scores_a_base_model_without_prompts_or_downloads(tmp_path):
     assert set(result["losses"]) == {"old_protocol_loss", "packed_loss"}
 
 
+def _old_protocol_argv(tmp_path: Path, validation: Path, out: Path, *extra: str) -> list[str]:
+    return [
+        "--weights",
+        str(_weights(tmp_path)),
+        "--out",
+        str(out),
+        "--kind",
+        "base",
+        "--validation",
+        str(validation),
+        "--allow-dirty",
+        "--device",
+        "cpu",
+        "--old-protocol",
+        *extra,
+    ]
+
+
+def _unpacked_only(tmp_path: Path) -> Path:
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _save_unpacked(validation / "unpacked.npz", _documents(10, 6))
+    return validation
+
+
+def test_old_protocol_mode_scores_only_the_old_protocol_loss_and_records_how(tmp_path):
+    validation = _unpacked_only(tmp_path)  # no packed store: the mode must not need one
+    out = tmp_path / "results.json"
+
+    code = main(_old_protocol_argv(tmp_path, validation, out, "--batch-size", "2", "--dtype", "fp32"))
+
+    result = json.loads(out.read_text())
+    expected = old_protocol_loss(_model(), validation / "unpacked.npz", end_id=1, batch_size=2)
+    entry = result["losses"]["old_protocol_loss"]
+    assert code == 0
+    assert set(result["losses"]) == {"old_protocol_loss"}
+    assert entry["value"] == pytest.approx(expected, rel=1e-5)
+    assert (entry["dtype"], entry["device"], entry["batch_size"]) == ("float32", "cpu", 2)
+    assert (result["benchmarks"], result["answers"]) == ({}, [])
+
+
+def test_old_protocol_mode_defaults_to_the_old_runs_batch_of_32(tmp_path):
+    validation = tmp_path / "validation"
+    validation.mkdir()
+    _save_unpacked(validation / "unpacked.npz", _documents(32, 6))
+    out = tmp_path / "results.json"
+
+    main(_old_protocol_argv(tmp_path, validation, out))
+
+    assert json.loads(out.read_text())["losses"]["old_protocol_loss"]["batch_size"] == 32
+
+
+def test_old_protocol_mode_refuses_bf16_on_cpu(tmp_path):
+    validation = _unpacked_only(tmp_path)
+    out = tmp_path / "results.json"
+
+    with pytest.raises(SystemExit, match="bf16"):
+        main(_old_protocol_argv(tmp_path, validation, out, "--batch-size", "2", "--dtype", "bf16"))
+    assert not out.exists()
+
+
+def test_old_protocol_mode_refuses_a_chat_model_and_prompts(tmp_path):
+    validation = _unpacked_only(tmp_path)
+
+    with pytest.raises(SystemExit, match="base"):
+        main(
+            [
+                *_old_protocol_argv(tmp_path, validation, tmp_path / "r.json", "--batch-size", "2")[:4],
+                "--kind",
+                "chat",
+                "--validation",
+                str(validation),
+                "--old-protocol",
+                "--prompts",
+                str(tmp_path / "p.json"),
+            ]
+        )
+
+
+def test_batch_size_and_dtype_need_the_old_protocol_flag(tmp_path):
+    validation = _unpacked_only(tmp_path)
+    argv = _old_protocol_argv(tmp_path, validation, tmp_path / "r.json", "--batch-size", "2")
+    argv.remove("--old-protocol")
+
+    with pytest.raises(SystemExit, match="--old-protocol"):
+        main(argv)
+
+
 def test_main_refuses_a_chat_model_without_prompts(tmp_path):
     with pytest.raises(SystemExit, match="--prompts"):
         main(

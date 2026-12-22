@@ -21,6 +21,9 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 - `runpodctl` is not used. Version 3.2.0 has no flag for a pod stop time (`pod create --help` is saved in
   `tests/fixtures/runpodctl/`), so the launcher calls the RunPod REST API v2 with `curl`, which has `stopAt`.
   The API key and request bodies go to `curl` on standard input, so they never appear in the process list.
+  Using REST with `curl` in place of `runpodctl pod create` was accepted on the project's review (ruling R33)
+  because every pod must have a stop time. The tests use `tests/fake_curl` (the original plan called it
+  `fake_runpodctl`).
 
 ## Stage order
 
@@ -43,7 +46,7 @@ Add `--dry-run` before any command to print what it would create and its maximum
 | `smoke` | 200 pretraining steps with a forced crash and resume; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
 | `pretrain` | Starts or resumes pretraining. Needs a recorded smoke result, which supplies the throughput alert baseline. | A100 SXM, up to 95 h | $208.05 |
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |
-| `evaluate` | Scores the pretrained and SFT weights. | A100 SXM, up to 2 h | $4.38 |
+| `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, then scores the pretrained and SFT weights. | A100 SXM, up to 2 h | $4.38 |
 | `status` | Prints the cap, committed spend, running pods, which stages are finished and the smoke throughput. | none | $0 |
 | `stop` | Asks each running pod for a checkpoint (SIGTERM to training), waits, then terminates it. | none | $0 |
 | `delete-volume` | Deletes the network volume and everything on it. | none | $0 |
@@ -142,13 +145,20 @@ the stage really did finish.
 `PACKEDLM_LAUNCHES_FILE`. `PACKEDLM_POLL_SECONDS` and `PACKEDLM_POLL_LIMIT` change how often and how many times
 `smoke` and `stop` poll. The tests use the last two.
 
+## Evaluate stage outputs
+
+All under `/workspace/eval/` on the volume. The cross-check (ruling R28) scores the old checkpoint
+(`/workspace/old-v1`, downloaded from the Hugging Face repo `objones25/llm-from-scratch-479m-v1` on first use,
+latest revision) and the new base weights with `python -m packedlm.evaluate --old-protocol --batch-size 32
+--dtype fp32|bf16`. That mode computes only the old run's validation loss. It writes
+`old-protocol-old-fp32.json`, `old-protocol-old-bf16.json`, `old-protocol-new-fp32.json` and
+`old-protocol-new-bf16.json`, each recording the value, dtype, device, batch size and autocast setting. `bf16`
+means autocast on CUDA and is refused on a CPU. `base.json` and `chat.json` are the full evaluations.
+
 ## Not finished
 
-- `smoke` needs the training log to contain one record per step with `"message": "step"`, `step`, `loss` and
-  `tokens_per_s`. `packedlm.train` does not write these yet (it sends per-step values to W&B only), so `smoke`
-  will stop with a message saying so until it does.
-- The old-versus-new cross-check at batch 32 in bf16 autocast and in fp32 (ruling R28) is not in the `evaluate`
-  stage. `python -m packedlm.evaluate` has no flag for batch size, dtype or the old protocol.
+- The old-weights repository name comes from the project plan. The `evaluate` stage has not downloaded from it yet,
+  and it takes the latest revision, not a pinned one.
 - Nothing here has run against RunPod. The request and answer formats come from RunPod's published OpenAPI
   document (`https://api.runpod.io/v2/openapi.json`, read 2026-12-21) and the tests use a fake `curl`.
 

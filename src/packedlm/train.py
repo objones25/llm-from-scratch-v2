@@ -426,6 +426,20 @@ class _Trainer:
         if self.options.dollars_per_hour is not None:
             metrics["train/spend_usd"] = self.options.dollars_per_hour * self._wall_s() / 3600
         self._log(metrics)
+        # The JSON log gets the same numbers, so the launcher's smoke stage can compare two runs' losses and read
+        # the throughput without W&B. It is a log record, not a second W&B call.
+        logger.info(
+            "step",
+            extra={
+                "step": completed,
+                "loss": result.loss,
+                "lr": result.lr,
+                "grad_norm": result.grad_norm,
+                "tokens_per_s": tokens_per_s,
+                "step_time_s": step_time_s,
+                "data_wait_s": data_wait_s,
+            },
+        )
         self._check_throughput(completed, tokens_per_s)
         if before is not None:
             # clip_grad_norm_ multiplied the gradients by this; undo it so block norms are the pre-clip ones

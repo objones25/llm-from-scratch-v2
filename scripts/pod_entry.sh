@@ -35,8 +35,8 @@ delete_self() {
     log "cannot delete this pod: RUNPOD_POD_ID or RUNPOD_API_KEY is not set"
     return 0
   fi
-  printf 'url = "https://api.runpod.io/v2/pods/%s"\nrequest = "DELETE"\nheader = "Authorization: Bearer %s"\n' "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" |
-    curl --silent --max-time 30 --config - >/dev/null || log "the delete request failed; RunPod will stop the pod at its stop time"
+  printf 'url = "https://api.runpod.io/v2/pods/%s"\nrequest = "DELETE"\nheader = "Authorization: Bearer %s"\n' "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" \
+    | curl --silent --max-time 30 --config - >/dev/null || log "the delete request failed; RunPod will stop the pod at its stop time"
 }
 
 fail() {
@@ -161,12 +161,29 @@ stage_smoke() {
   sleep "$SMOKE_RESULT_WAIT_S"
 }
 
-# evaluate: the new models. The old-vs-new cross-check at batch 32 in bf16 autocast and fp32 (ruling R28) is not
-# here: `python -m packedlm.evaluate` has no flag for batch size, dtype or the old protocol.
+# evaluate: first the old-protocol cross-check (ruling R28): the old checkpoint and the new base weights each get
+# the old run's validation loss at batch 32, in fp32 and in bf16 autocast, so the two numbers can be compared on
+# the same terms. Then the full evaluations of the new models.
+OLD_WEIGHTS_REPO=objones25/llm-from-scratch-479m-v1 # the old checkpoint, converted; public, weights only
+OLD_PROTOCOL_BATCH_SIZE=32
+
+old_protocol_check() { # old_protocol_check WEIGHTS_DIR NAME
+  local dtype
+  for dtype in fp32 bf16; do
+    uv run python -m packedlm.evaluate --weights "$1" --out "$workspace/eval/old-protocol-$2-$dtype.json" --kind base --validation "$data/validation" --old-protocol --batch-size "$OLD_PROTOCOL_BATCH_SIZE" --dtype "$dtype" || fail "old-protocol check of the $2 weights ($dtype) failed"
+  done
+}
+
 stage_evaluate() {
-  local out=$workspace/eval
-  uv run python -m packedlm.evaluate --weights "$runs/pretrain/final" --out "$out/base" --kind base --validation "$data/validation" || fail "evaluate base failed"
-  uv run python -m packedlm.evaluate --weights "$runs/sft/final" --out "$out/chat" --kind chat --validation "$data/validation" --prompts artifacts/comparison_prompts.json || fail "evaluate chat failed"
+  local old=$workspace/old-v1
+  mkdir -p "$workspace/eval"
+  if [[ ! -e $old/model.safetensors ]]; then
+    uv run hf download "$OLD_WEIGHTS_REPO" --local-dir "$old" || fail "could not download the old weights from $OLD_WEIGHTS_REPO"
+  fi
+  old_protocol_check "$old" old
+  old_protocol_check "$runs/pretrain/final" new
+  uv run python -m packedlm.evaluate --weights "$runs/pretrain/final" --out "$workspace/eval/base.json" --kind base --validation "$data/validation" || fail "evaluate base failed"
+  uv run python -m packedlm.evaluate --weights "$runs/sft/final" --out "$workspace/eval/chat.json" --kind chat --validation "$data/validation" --prompts artifacts/comparison_prompts.json || fail "evaluate chat failed"
 }
 
 main() {

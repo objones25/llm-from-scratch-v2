@@ -12,13 +12,28 @@ case ${1-} in
   run) shift ;;
   *) exit 64 ;;
 esac
+if [[ ${1-} == hf ]]; then # uv run hf download REPO --local-dir DIR
+  printf '%s\n' "$*" >>"$state/hf_calls.log"
+  if [[ -n ${FAKE_HF_FAIL-} ]]; then exit 1; fi
+  while (($# > 0)); do
+    if [[ $1 == --local-dir ]]; then mkdir -p "$2" && : >"$2/model.safetensors"; fi
+    shift
+  done
+  exit 0
+fi
 [[ ${1-} == python && ${2-} == -m ]] || exit 64
 module=$3
 shift 3
 case $module in
   packedlm.budget) PYTHONPATH="$FAKE_SRC" exec "$PACKEDLM_PYTHON" -m packedlm.budget "$@" ;;
+  packedlm.evaluate)
+    printf '%s\n' "$*" >>"$state/evaluate_calls.log"
+    exit 0
+    ;;
   packedlm.train) ;;
-  *) printf 'fake uv: no fake for %s\n' "$module" >&2; exit 64 ;;
+  *)
+    printf 'fake uv: no fake for %s\n' "$module" >&2; exit 64
+    ;;
 esac
 
 printf '%s\n' "$*" >>"$state/train_calls.log"
@@ -27,15 +42,22 @@ last=${FAKE_FINISH_AT:-5}
 finish=1
 while (($# > 0)); do
   case $1 in
-    --checkpoints) dir=$2; shift ;;
-    --stop-after-step) last=$2; finish=0; shift ;;
+    --checkpoints)
+      dir=$2; shift
+      ;;
+    --stop-after-step)
+      last=$2
+      finish=0; shift
+      ;;
     *) ;;
   esac
   shift
 done
 mkdir -p "$dir"
 if [[ -n ${FAKE_TRAIN_FAIL-} ]]; then exit 1; fi
-if [[ -n ${FAKE_REQUEST_STOP-} ]]; then : >"${PACKEDLM_WORKSPACE:?}/stop.requested"; exit 0; fi
+if [[ -n ${FAKE_REQUEST_STOP-} ]]; then
+  : >"${PACKEDLM_WORKSPACE:?}/stop.requested"; exit 0
+fi
 
 step=0
 if [[ -e $dir/checkpoint ]]; then step=$(cat "$dir/checkpoint"); fi

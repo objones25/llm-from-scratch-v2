@@ -456,6 +456,8 @@ def git_state(repo: Path, *, allow_dirty: bool) -> GitState:
 
 
 KINDS = ("base", "chat")
+DTYPES = ("fp32", "bf16")
+OLD_BATCH_SIZE = 32  # the old run's validation batch
 
 
 def evaluate_weights(
@@ -473,8 +475,14 @@ def evaluate_weights(
     max_new_tokens: int = MAX_NEW_TOKENS,
     n_resamples: int = N_RESAMPLES,
     device: torch.device | None = None,
+    old_protocol_only: bool = False,
+    old_batch_size: int = OLD_BATCH_SIZE,
+    bf16_autocast: bool = False,
 ) -> None:
     """Score the exported weights in ``weights`` and write ``out`` (atomically).
+
+    ``old_protocol_only`` is the cross-check against the old run's own number: only the old-protocol loss is
+    computed (from ``unpacked.npz``), at ``old_batch_size`` rows, in fp32 or with bf16 autocast (CUDA only).
 
     A base model gets the old-protocol and packed validation losses; a chat model gets the SmolTalk test loss.
     Every benchmark and every prompt given is scored for either kind. ``validation`` is the directory written by
@@ -482,9 +490,12 @@ def evaluate_weights(
     """
     require(kind in KINDS, f"kind must be one of {KINDS}, got {kind!r}")
     require(set(benchmarks) <= set(BENCHMARKS), f"unknown benchmarks {sorted(set(benchmarks) - set(BENCHMARKS))}")
+    require(not old_protocol_only or kind == "base", "the old-protocol check is for a base model")
+    require(not bf16_autocast or old_protocol_only, "bf16 autocast is only for the old-protocol check")
     git = git_state(repo, allow_dirty=allow_dirty)  # first: a dirty tree should cost no compute
     model = load_weights(weights)
-    device = device or torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu")
+    device = device or default_device()
+    require(not bf16_autocast or device.type == "cuda", f"bf16 autocast needs a CUDA device, got {device.type}")
     model.to(device)
     tokenizer = Tokenizer.from_file(str(weights / "tokenizer.json")).compile()
     end_id = tokenizer.token_to_id(END_TOKEN)
@@ -496,14 +507,20 @@ def evaluate_weights(
     compute = {
         "dtype": str(next(model.parameters()).dtype).removeprefix("torch."),
         "device": device.type,
-        "autocast": "none",
+        "autocast": "bfloat16" if bf16_autocast else "none",
     }
     losses: dict[str, dict[str, Any]] = {}
+    old_compute = {**compute, "batch_size": old_batch_size}
     if validation is not None and kind == "base":
-        old = old_protocol_loss(model, validation / "unpacked.npz", end_id=cast(int, end_id))
-        packed_store = TokenStore(validation / "packed", verify_hashes=True)
-        packed = packed_loss(model, packed_store, seq_len=seq_len, rows_per_batch=rows_per_batch)
-        losses = {"old_protocol_loss": {"value": old, **compute}, "packed_loss": {"value": packed, **compute}}
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16_autocast):
+            old = old_protocol_loss(
+                model, validation / "unpacked.npz", end_id=cast(int, end_id), batch_size=old_batch_size
+            )
+        losses = {"old_protocol_loss": {"value": old, **old_compute}}
+        if not old_protocol_only:
+            packed_store = TokenStore(validation / "packed", verify_hashes=True)
+            packed = packed_loss(model, packed_store, seq_len=seq_len, rows_per_batch=rows_per_batch)
+            losses["packed_loss"] = {"value": packed, **compute}
     elif validation is not None:
         sft_store = TokenStore(validation / "sft", verify_hashes=True)
         chat = packed_loss(model, sft_store, seq_len=seq_len, rows_per_batch=rows_per_batch)
@@ -539,6 +556,10 @@ def evaluate_weights(
     logger.info("wrote %s", out)
 
 
+def default_device() -> torch.device:
+    return torch.accelerator.current_accelerator(check_available=True) or torch.device("cpu")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m packedlm.evaluate", description="Score exported weights.")
     parser.add_argument("--weights", type=Path, required=True, help="directory written by export_weights")
@@ -548,6 +569,18 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompts", type=Path, default=None, help="JSON list of the 200 prompts (chat only)")
     parser.add_argument(
         "--device", default=None, help="torch device; default: the accelerator if there is one, else cpu"
+    )
+    parser.add_argument(
+        "--old-protocol",
+        action="store_true",
+        help="base model only: score just the old-protocol loss, as a cross-check against the old run's number",
+    )
+    parser.add_argument("--batch-size", type=int, default=None, help="rows per batch with --old-protocol (default 32)")
+    parser.add_argument(
+        "--dtype",
+        choices=DTYPES,
+        default=None,
+        help="with --old-protocol: fp32 (default) or bf16, which is autocast on CUDA and refused on cpu",
     )
     parser.add_argument(
         "--allow-dirty", action="store_true", help="run on a tree with uncommitted changes (tests only)"
@@ -564,6 +597,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("--prompts is required for a chat model")
     if not chat and prompts_path is not None:
         raise SystemExit("--prompts is only for a chat model")
+    old_only: bool = args.old_protocol
+    if not old_only and (args.batch_size is not None or args.dtype is not None):
+        raise SystemExit("--batch-size and --dtype are only for --old-protocol")
+    if old_only and (chat or prompts_path is not None):
+        raise SystemExit("--old-protocol is for a base model, without --prompts")
+    device = torch.device(args.device) if args.device else default_device()
+    bf16 = args.dtype == "bf16"
+    if bf16 and device.type != "cuda":
+        raise SystemExit(f"--dtype bf16 is autocast and needs a CUDA device, got {device.type}")
     evaluate_weights(
         args.weights,
         args.out,
@@ -573,7 +615,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         benchmarks={name: load_benchmark(name) for name in BENCHMARKS} if chat else {},
         prompts=load_prompts(prompts_path) if prompts_path is not None else [],
         allow_dirty=args.allow_dirty,
-        device=torch.device(args.device) if args.device else None,
+        device=device,
+        old_protocol_only=old_only,
+        old_batch_size=args.batch_size if args.batch_size is not None else OLD_BATCH_SIZE,
+        bf16_autocast=bf16,
     )
     return 0
 

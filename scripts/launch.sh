@@ -19,10 +19,10 @@ readonly SCRIPT_DIR ROOT
 
 # ---- settings (the numbers come from docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-design.md) ----
 
-readonly CAP_USD=250                 # total RunPod spend for the project
-readonly STORAGE_RESERVE_USD=10      # kept back from launches for the volume's monthly cost
-readonly SMOKE_LIMIT_USD=235         # smoke fails when the projected project total is above this
-readonly BILLING_LAG_HOURS=2         # assumed delay before a pod's cost shows in billing (unverified)
+readonly CAP_USD=250            # total RunPod spend for the project
+readonly STORAGE_RESERVE_USD=10 # kept back from launches for the volume's monthly cost
+readonly SMOKE_LIMIT_USD=235    # smoke fails when the projected project total is above this
+readonly BILLING_LAG_HOURS=2    # assumed delay before a pod's cost shows in billing (unverified)
 readonly BILLING_SINCE=2026-12-21T00:00:00Z
 readonly API=https://api.runpod.io
 readonly VOLUME_NAME=packedlm-v2
@@ -32,8 +32,8 @@ readonly POD_PREFIX=packedlm-
 # the pod installs torch from uv.lock, so the image only has to provide the driver-side CUDA). Digest read from
 # the registry on 2026-12-21; see docs/launching.md.
 readonly IMAGE='runpod/pytorch:3.1.0-cu1320-torch2150-ubuntu2404@sha256:1ae408e4733ef1f769f370109d8e61dc51e1d0ea5b0f60adb6ad6d3f713b3424'
-readonly A100_PRICE_USD=2.19         # Secure Cloud A100 SXM, 2026-12-21
-readonly CPU_PRICE_USD=1.50          # an upper bound for the CPU pod; a pod that reports more is deleted at once
+readonly A100_PRICE_USD=2.19 # Secure Cloud A100 SXM, 2026-12-21
+readonly CPU_PRICE_USD=1.50  # an upper bound for the CPU pod; a pod that reports more is deleted at once
 readonly POLL_SECONDS_DEFAULT=60
 readonly POLL_LIMIT_DEFAULT=100
 
@@ -180,10 +180,10 @@ fetch_state() {
   now=$(now_utc)
   api_ok GET v2/pods "$tmpdir/pods.json"
   api_ok GET v2/network-volumes "$tmpdir/volumes.json"
-  api_ok GET "v2/billing/pods?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_pods.json" ||
-    die "billing could not be read; refusing because spend would be a guess"
-  api_ok GET "v2/billing/network-volumes?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_volumes.json" ||
-    die "billing could not be read; refusing because spend would be a guess"
+  api_ok GET "v2/billing/pods?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_pods.json" \
+    || die "billing could not be read; refusing because spend would be a guess"
+  api_ok GET "v2/billing/network-volumes?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_volumes.json" \
+    || die "billing could not be read; refusing because spend would be a guess"
 }
 
 # Record pods that have stopped. An EXITED pod stopped itself after finishing its stage, so it is recorded as
