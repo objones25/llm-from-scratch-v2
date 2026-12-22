@@ -149,6 +149,8 @@ The saved answers feed a slider on the page that shows the model learning.
 | `sft` | Starts or resumes from the pretrained weights | A100 |
 | `status`, `stop` | State, spend and last metrics; checkpoint, then terminate | none |
 
+Amendment, 2026-12-22: no A100 was free in the data centers with network volumes, so the launcher also accepts an H100 SXM (`PACKEDLM_GPU=h100`, $4.39/h). The training is unchanged (same model, data, batches, steps and schedule in bf16); speed, price and small run-to-run numeric differences are not. The run's GPU is recorded with the smoke result, and the dashboard must state it next to the old run's A100.
+
 - **Confirmation.** Every paid command prints its maximum cost and needs a typed confirmation at a terminal, so an agent cannot launch it.
 - **Spending cap.** Before each launch the script reads past spend for this project's pods from RunPod billing and refuses if it cannot. It then sets the pod's auto-terminate time from the money left.
 - **Finishing.** The pod deletes itself when a stage completes.

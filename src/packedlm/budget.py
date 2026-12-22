@@ -456,7 +456,12 @@ def curl_config(method: str, url: str, key: str, body: str | None) -> str:
 
 # --- the pod request ----------------------------------------------------------------------------------------------
 
-GPU_ID = "NVIDIA A100-SXM4-80GB"
+# The GPUs a stage may run on, by the name PACKEDLM_GPU takes: RunPod's id and its Secure Cloud price per hour
+# (get-capacity, 2026-12-22). The plan used the A100; the H100 SXM was added when no A100 was free.
+GPU_OPTIONS: dict[str, tuple[str, float]] = {
+    "a100": ("NVIDIA A100-SXM4-80GB", 2.19),
+    "h100": ("NVIDIA H100 80GB HBM3", 4.39),
+}
 MIN_CUDA_VERSION = "13.0"  # the locked torch wheels bring CUDA 13 libraries, which need a driver for 13
 CPU_ID, CPU_VCPUS = "cpu5c", 16
 # The CPU flavors and sizes prepare may run on, in the order launch.sh tries them when RunPod has no capacity for one
@@ -485,6 +490,7 @@ def pod_body(
     env: Mapping[str, str],
     start_command: str,
     cpu: tuple[str, int] | None = None,
+    gpu: str | None = None,
 ) -> str:
     """The ``POST /v2/pods`` body. It always has a ``stopAt`` (RunPod stops the pod then, whatever the pod is
     doing) and never restarts the container: the supervisor inside the pod owns restarts."""
@@ -498,13 +504,18 @@ def pod_body(
         raise BudgetError(f"stop_at has no timezone: {stop_at!r}")
     if machine not in ("gpu", "cpu"):
         raise BudgetError(f"machine must be gpu or cpu, got {machine!r}")
+    if gpu is not None and machine != "gpu":
+        raise BudgetError(f"a gpu choice is only for gpu pods, got {gpu!r} for a {machine} pod")
+    gpu_name = "a100" if gpu is None else gpu
+    if gpu_name not in GPU_OPTIONS:
+        raise BudgetError(f"gpu must be one of {', '.join(GPU_OPTIONS)}, got {gpu_name!r}")
     if cpu is not None and machine != "cpu":
         raise BudgetError(f"a cpu choice is only for cpu pods, got {cpu!r} for a {machine} pod")
     cpu_id, cpu_vcpus = (CPU_ID, CPU_VCPUS) if cpu is None else cpu
     if (cpu_id, cpu_vcpus) not in CPU_OPTIONS:
         raise BudgetError(f"cpu choice {cpu_id}:{cpu_vcpus} is not in CPU_OPTIONS")
     compute: dict[str, Any] = (
-        {"gpu": {"id": GPU_ID, "count": 1, "minCudaVersion": MIN_CUDA_VERSION}}
+        {"gpu": {"id": GPU_OPTIONS[gpu_name][0], "count": 1, "minCudaVersion": MIN_CUDA_VERSION}}
         if machine == "gpu"
         else {"cpu": {"id": cpu_id, "vcpuCount": cpu_vcpus}}
     )
@@ -737,15 +748,19 @@ def _build_parser() -> argparse.ArgumentParser:
         launch.add_argument(f"--{flag}", required=True)
     launch.add_argument("--intent-id", default=None)
     add("outcome-event", "pod-id", "outcome", "at")
-    add("smoke-event", "result")
+    add("smoke-event", "result", "gpu")
     add("smoke-check", "first-log", "second-log", "out")
     add("smoke-report", "result", "committed", "price", "limit")
-    add("smoke-baseline", "launches")
+    baseline = sub.add_parser("smoke-baseline")
+    baseline.add_argument("--launches", required=True)
+    baseline.add_argument("--gpu", help="refuse a smoke result measured on another GPU")
+    add("gpu-price", "gpu")
     body = sub.add_parser("pod-body")
     for flag in ("name", "image", "machine", "volume-id", "data-center", "stop-at", "start-command"):
         body.add_argument(f"--{flag}", required=True)
     body.add_argument("--env", action="append", default=[], help="NAME=value, repeatable")
     body.add_argument("--cpu", help="ID:VCPUS from CPU_OPTIONS, for a cpu pod (default the first)")
+    body.add_argument("--gpu", help="a name from GPU_OPTIONS, for a gpu pod (default a100)")
     sub.add_parser("cpu-options", help="the CPU fallback list, one ID:VCPUS per line")
     field = sub.add_parser("json-field")
     field.add_argument("path", help="dotted path into the JSON on standard input")
@@ -794,8 +809,16 @@ def _smoke_check(args: argparse.Namespace) -> str:
 
 
 def _smoke_baseline(args: argparse.Namespace) -> str:
+    """The latest smoke throughput, refused unless it was measured on ``args.gpu``: the cost projection and the
+    throughput alert only hold on the GPU they were measured on."""
     for event in reversed(_events(_launch_lines(args.launches))):
         if event["event"] == "smoke":
+            measured_on = event.get("gpu")
+            if args.gpu is not None and measured_on != args.gpu:
+                raise BudgetError(
+                    f"the latest smoke result was measured on {measured_on}, not {args.gpu}; "
+                    f"run `launch.sh smoke` with PACKEDLM_GPU={args.gpu} first"
+                )
             return str(event["throughput_tokens_per_s"])
     raise BudgetError("no smoke result is recorded; run `launch.sh smoke` first")
 
@@ -877,13 +900,21 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
         return _event_json(event="outcome", pod_id=args.pod_id, outcome=args.outcome, at=args.at)
     if command == "smoke-event":
         result = _load(_text(args.result), "smoke result")
-        return _event_json(event="smoke", throughput_tokens_per_s=_number(result, "throughput_tokens_per_s"))
+        if args.gpu not in GPU_OPTIONS:
+            raise BudgetError(f"gpu must be one of {', '.join(GPU_OPTIONS)}, got {args.gpu!r}")
+        return _event_json(
+            event="smoke", gpu=args.gpu, throughput_tokens_per_s=_number(result, "throughput_tokens_per_s")
+        )
     if command == "smoke-check":
         return _smoke_check(args)
     if command == "smoke-report":
         return _smoke_report(args)
     if command == "smoke-baseline":
         return _smoke_baseline(args)
+    if command == "gpu-price":
+        if args.gpu not in GPU_OPTIONS:
+            raise BudgetError(f"gpu must be one of {', '.join(GPU_OPTIONS)}, got {args.gpu!r}")
+        return f"{GPU_OPTIONS[args.gpu][1]:.2f}"
     if command == "curl-config":
         return _curl_config_from_stdin(args)
     if command == "json-field":
@@ -911,6 +942,7 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
             env=env,
             start_command=args.start_command,
             cpu=_cpu_choice(args.cpu),
+            gpu=args.gpu,
         )
     if command == "cpu-options":
         return "\n".join(f"{flavor}:{vcpus}" for flavor, vcpus in CPU_OPTIONS)

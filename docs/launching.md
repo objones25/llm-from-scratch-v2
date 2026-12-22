@@ -52,11 +52,19 @@ Add `--dry-run` before any command to print what it would create and its maximum
 |---|---|---|---|
 | `init` | Step 0, once. Creates the empty launch record `.launches.jsonl` in this checkout. It refuses if the file already exists, and calls no API. | none | $0 |
 | `secrets` | Stores `WANDB_API_KEY` and `HF_TOKEN` from `.env` as RunPod secrets with the same names. Pods read them as `{{ RUNPOD_SECRET_<name> }}`. A secret that already exists is left alone. | none | $0 |
-| `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. If RunPod has no capacity for a CPU machine, it tries the next in `CPU_OPTIONS` (`src/packedlm/budget.py`): cpu5c, cpu5g, then cpu3c, each with 16 then 8 vCPUs. GPU stages never fall back: they ask for the A100 only. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
+| `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. If RunPod has no capacity for a CPU machine, it tries the next in `CPU_OPTIONS` (`src/packedlm/budget.py`): cpu5c, cpu5g, then cpu3c, each with 16 then 8 vCPUs. GPU stages never fall back: they ask for the one GPU `PACKEDLM_GPU` names. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
 | `smoke` | 200 pretraining steps with a forced crash and resume and with validation and sampling every 100 steps; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
 | `pretrain` | Starts or resumes pretraining. Needs a recorded smoke result, which supplies the throughput alert baseline. | A100 SXM, up to 95 h | $208.05 |
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |
 | `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, scores the pretrained weights, then scores the SFT weights and the old checkpoint as chat models. | A100 SXM, up to 2 h | $4.38 |
+
+The GPU stages run on the GPU named by `PACKEDLM_GPU`: `a100` (the default, A100 SXM 80 GB at $2.19/h) or `h100`
+(H100 SXM 80 GB at $4.39/h). Both are RunPod Secure Cloud prices read on 2026-12-22 and kept in `GPU_OPTIONS` in
+`src/packedlm/budget.py`. The table's hours and costs are for the A100; with `h100` the launcher prints its own,
+and the cap shortens the hours it allows. The smoke result records its GPU, and `pretrain`, `sft` and `evaluate`
+refuse to run on another GPU than the latest smoke run measured, because the cost projection and the throughput
+alert only hold on that GPU. To switch GPUs, set `PACKEDLM_GPU` and run `smoke` again.
+
 | `status` | Prints the cap, committed spend, running pods, which stages are finished and the smoke throughput. | none | $0 |
 | `stop` | Asks each running training pod (smoke, pretrain, sft) for a checkpoint (SIGTERM to training), waits, then terminates it. Any other pod (prepare, evaluate) has nothing to save and is terminated at once. | none | $0 |
 | `delete-volume` | Deletes the network volume and everything on it. | none | $0 |
@@ -185,7 +193,7 @@ is not up yet), 503 (exec busy), no answer, or `exitCode` is not 0 (the file is 
 (400, 401, 403, 413, 422, 5xx, a 200 with no `exitCode`) deletes the pod at once, and a 404 means the pod is already
 gone. When the poll limit passes it deletes the pod too. After a result, it deletes the pod, and prints the throughput, the projected
 pretraining and SFT hours, and the projected total project cost (committed spend plus the rest of the project at
-the measured speed and $2.19/h). It exits non-zero and records nothing when the projection is above $235, which
+the measured speed and the GPU's price). It exits non-zero and records nothing when the projection is above $235, which
 would leave too little for restarts. In that case stop and decide before running `pretrain`. A within-limit result
 is saved in `.launches.jsonl`, and `pretrain` passes its throughput to training as the alert baseline.
 
@@ -251,6 +259,7 @@ On your machine (`scripts/launch.sh`):
 | Variable | Meaning |
 |---|---|
 | `PACKEDLM_DATA_CENTER` | RunPod data center id; read only when `prepare` creates the volume |
+| `PACKEDLM_GPU` | `a100` (default) or `h100`: the GPU for smoke, pretrain, sft and evaluate |
 | `PACKEDLM_REPO_URL` | public https URL the pod clones (default: `origin`); credentials in the URL are refused |
 | `PACKEDLM_PYTHON` | the Python interpreter (default `.venv/bin/python`, else `python3`) |
 | `PACKEDLM_ENV_FILE` | a different `.env` file |

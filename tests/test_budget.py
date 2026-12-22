@@ -1138,3 +1138,57 @@ def test_pod_name_reads_the_named_pod_from_the_list():
 def test_pod_name_refuses_an_unknown_pod():
     with pytest.raises(budget.BudgetError, match=r"^pod list has no single named pod c$"):
         budget.pod_name('{"pods": [{"id": "a", "name": "x"}]}', "c")
+
+
+def test_a_gpu_pod_can_ask_for_an_h100_sxm():
+    body = _body(gpu="h100")
+
+    assert body["gpu"] == {"id": "NVIDIA H100 80GB HBM3", "count": 1, "minCudaVersion": "13.0"}
+
+
+def test_an_unknown_gpu_is_refused():
+    with pytest.raises(budget.BudgetError, match=r"^gpu must be one of a100, h100, got 'v100'$"):
+        _body(gpu="v100")
+
+
+def test_a_cpu_pod_refuses_a_gpu_choice():
+    with pytest.raises(budget.BudgetError, match=r"^a gpu choice is only for gpu pods"):
+        _body(machine="cpu", gpu="h100")
+
+
+@pytest.mark.parametrize(("gpu", "price"), [("a100", "2.19"), ("h100", "4.39")])
+def test_gpu_price_is_the_secure_cloud_rate(gpu: str, price: str, capsys: pytest.CaptureFixture[str]):
+    assert budget.main(["gpu-price", "--gpu", gpu]) == 0
+
+    assert capsys.readouterr().out.strip() == price
+
+
+def test_the_smoke_event_records_its_gpu(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    result = tmp_path / "smoke.json"
+    result.write_text('{"throughput_tokens_per_s": 90000.0}')
+
+    assert budget.main(["smoke-event", "--result", str(result), "--gpu", "h100"]) == 0
+
+    assert json.loads(capsys.readouterr().out) == {
+        "event": "smoke",
+        "gpu": "h100",
+        "throughput_tokens_per_s": pytest.approx(90000.0),
+    }
+
+
+def test_the_smoke_baseline_is_the_latest_smoke_on_the_same_gpu(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    launches = tmp_path / "launches.jsonl"
+    launches.write_text('{"event": "smoke", "gpu": "h100", "throughput_tokens_per_s": 90000.0}\n')
+
+    assert budget.main(["smoke-baseline", "--launches", str(launches), "--gpu", "h100"]) == 0
+
+    assert capsys.readouterr().out.strip() == "90000.0"
+
+
+def test_the_smoke_baseline_refuses_a_smoke_measured_on_another_gpu(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    launches = tmp_path / "launches.jsonl"
+    launches.write_text('{"event": "smoke", "gpu": "a100", "throughput_tokens_per_s": 30650.0}\n')
+
+    assert budget.main(["smoke-baseline", "--launches", str(launches), "--gpu", "h100"]) == 2
+
+    assert "the latest smoke result was measured on a100, not h100" in capsys.readouterr().err

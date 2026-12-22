@@ -51,8 +51,8 @@ set_billing() {
   printf '{"records": [], "metadata": {"query": {}, "recordCount": 0, "uniqueNetworkVolumeCount": 0, "totals": {"totalAmount": 0, "standardAmount": 0, "highPerformanceAmount": 0}}}' >"$FAKE_STATE/billing_volumes.json"
 }
 
-record_smoke() {
-  printf '{"event": "smoke", "throughput_tokens_per_s": 30650.0}\n' >>"$ROOT/.launches.jsonl"
+record_smoke() { # record_smoke [GPU]
+  printf '{"event": "smoke", "gpu": "%s", "throughput_tokens_per_s": 30650.0}\n' "${1:-a100}" >>"$ROOT/.launches.jsonl"
 }
 
 # Run the launcher with TEXT typed at a terminal (tests/run_in_pty.py supplies the pseudo-terminal).
@@ -730,4 +730,24 @@ smoke_result() { # a good smoke result as the pod's exec answer
   typed pretrain pretrain
   [ "$status" -ne 0 ]
   [ "$(wc -l <"$FAKE_STATE/refused_bodies.log" | tr -d ' ')" -eq 1 ]
+}
+
+@test "PACKEDLM_GPU=h100 asks RunPod for an H100 SXM at its own price" {
+  PACKEDLM_GPU=h100 typed smoke smoke
+  [[ $output == *"stage: smoke (gpu pod: h100, \$4.39/hour)"* ]]
+  [[ $(body_field gpu) == *'"id": "NVIDIA H100 80GB HBM3"'* ]]
+}
+
+@test "a GPU stage refuses to run on another GPU than the smoke run measured" {
+  record_smoke a100
+  PACKEDLM_GPU=h100 typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"the latest smoke result was measured on a100, not h100"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "an unknown PACKEDLM_GPU is a usage error" {
+  PACKEDLM_GPU=v100 run /bin/bash "$LAUNCH" --dry-run smoke
+  [ "$status" -eq 2 ]
+  [[ $output == *"PACKEDLM_GPU must be a100 or h100, got 'v100'"* ]]
 }

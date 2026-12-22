@@ -32,8 +32,8 @@ readonly POD_PREFIX=packedlm-
 # the pod installs torch from uv.lock, so the image only has to provide the driver-side CUDA). Digest read from
 # the registry on 2026-12-21; see docs/launching.md.
 readonly IMAGE='runpod/pytorch:3.1.0-cu1320-torch2150-ubuntu2404@sha256:1ae408e4733ef1f769f370109d8e61dc51e1d0ea5b0f60adb6ad6d3f713b3424'
-readonly A100_PRICE_USD=2.19 # Secure Cloud A100 SXM, 2026-12-21
-readonly CPU_PRICE_USD=1.50  # an upper bound for the CPU pod; a pod that reports more is deleted at once
+readonly GPU=${PACKEDLM_GPU:-a100} # a100 or h100; prices are in GPU_OPTIONS in src/packedlm/budget.py
+readonly CPU_PRICE_USD=1.50        # an upper bound for the CPU pod; a pod that reports more is deleted at once
 readonly POLL_SECONDS_DEFAULT=60
 readonly POLL_LIMIT_DEFAULT=100
 
@@ -69,10 +69,11 @@ Commands:
   init           create the empty launch record .launches.jsonl (once, before the first launch)
   secrets        store WANDB_API_KEY and HF_TOKEN from .env as RunPod secrets
   prepare        CPU pod: create the volume if missing, build the data shards
-  smoke          A100 pod: 200 steps, kill at step 120, resume; prints throughput and projected cost
-  pretrain       A100 pod: start or resume pretraining (the same command both times)
-  sft            A100 pod: start or resume SFT from the pretrained weights
-  evaluate       A100 pod: score the new models
+  smoke          GPU pod: 200 steps, kill at step 120, resume; prints throughput and projected cost
+  pretrain       GPU pod: start or resume pretraining (the same command both times)
+  sft            GPU pod: start or resume SFT from the pretrained weights
+  evaluate       GPU pod: score the new models
+The GPU is PACKEDLM_GPU (a100, the default, or h100). Every GPU stage must use the GPU the smoke run measured.
   status         spend against the cap, running pods, finished stages
   stop           ask the running pod for a checkpoint, then terminate it
   delete-volume  delete the network volume (you must type its name)
@@ -284,10 +285,10 @@ confirm() {
 stage_setup() {
   case $1 in
     prepare) machine=cpu price=$CPU_PRICE_USD limit_hours=8 ;;
-    smoke) machine=gpu price=$A100_PRICE_USD limit_hours=1.5 ;;
-    pretrain) machine=gpu price=$A100_PRICE_USD limit_hours=95 ;;
-    sft) machine=gpu price=$A100_PRICE_USD limit_hours=12 ;;
-    evaluate) machine=gpu price=$A100_PRICE_USD limit_hours=2 ;;
+    smoke) machine=gpu limit_hours=1.5 ;;
+    pretrain) machine=gpu limit_hours=95 ;;
+    sft) machine=gpu limit_hours=12 ;;
+    evaluate) machine=gpu limit_hours=2 ;;
     *) usage_error "unknown stage: $1" ;;
   esac
 }
@@ -295,10 +296,15 @@ stage_setup() {
 launch_stage() {
   local stage=$1 machine price limit_hours
   stage_setup "$stage"
+  case $GPU in
+    a100 | h100) ;;
+    *) usage_error "PACKEDLM_GPU must be a100 or h100, got '$GPU'" ;;
+  esac
   [[ $IMAGE == *@sha256:* ]] || die "the pod image is not pinned by digest"
   load_env
   need_env RUNPOD_API_KEY
   find_python
+  if [[ $machine == gpu ]]; then price=$(py gpu-price --gpu "$GPU") || die "no price for GPU $GPU"; fi
   git_commit_to_run
   tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
   if ((dry_run == 0)); then acquire_launch_lock; fi
@@ -325,9 +331,11 @@ launch_stage() {
     [[ -n $data_center ]] || die "volume $VOLUME_NAME is missing and PACKEDLM_DATA_CENTER (a RunPod data center id) is not set"
   fi
 
+  # Every GPU stage after smoke runs on the GPU smoke measured; pretrain also gets that throughput as its baseline.
   local baseline=''
-  if [[ $stage == pretrain ]]; then
-    baseline=$(py smoke-baseline --launches "$(launches_file)") || die "no smoke result is recorded; run '$SCRIPT_NAME smoke' first"
+  if [[ $machine == gpu && $stage != smoke ]]; then
+    baseline=$(py smoke-baseline --launches "$(launches_file)" --gpu "$GPU") || die "no usable smoke result for $GPU; see the message above"
+    if [[ $stage != pretrain ]]; then baseline=''; fi
   fi
 
   local committed allowed hours cost
@@ -339,7 +347,11 @@ launch_stage() {
   deadline=$(py add-hours --start "$now" --hours "$hours")
   deadline_epoch=$(py to-epoch --at "$deadline")
 
-  printf 'stage: %s (%s pod, $%s/hour)\n' "$stage" "$machine" "$price"
+  if [[ $machine == gpu ]]; then
+    printf 'stage: %s (gpu pod: %s, $%s/hour)\n' "$stage" "$GPU" "$price"
+  else
+    printf 'stage: %s (cpu pod, $%s/hour)\n' "$stage" "$price"
+  fi
   printf 'commit: %s\nimage: %s\nvolume: %s (%s)\n' "$head_sha" "$IMAGE" "$VOLUME_NAME" "${volume_id:-to be created, ${VOLUME_GB} GB}"
   printf 'committed so far: $%s of $%s\n' "$committed" "$CAP_USD"
   printf 'runs at most %s hours, stopped by RunPod at %s\n' "$hours" "$deadline"
@@ -369,16 +381,17 @@ launch_stage() {
   [[ -z $live ]] || die "a pod appeared while waiting for the confirmation ($live); nothing was created"
 
   # A create request names one machine. A CPU stage tries each CPU choice in turn while RunPod reports no capacity;
-  # a GPU stage has one choice (the A100), so the comparison's hardware never changes silently.
-  local choices=('') choice line body intent_id code pod_id pod_cost created=0 cpu_args
+  # a GPU stage has one choice (PACKEDLM_GPU), so the hardware never changes silently.
+  local choices=('') choice line body intent_id code pod_id pod_cost created=0 machine_args
   if [[ $machine == cpu ]]; then
     choices=()
     while IFS= read -r line; do choices+=("$line"); done < <(py cpu-options)
   fi
   for choice in "${choices[@]}"; do
-    cpu_args=()
-    if [[ -n $choice ]]; then cpu_args=(--cpu "$choice"); fi
-    body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" ${cpu_args[@]+"${cpu_args[@]}"} "${env_args[@]}")
+    machine_args=()
+    if [[ -n $choice ]]; then machine_args=(--cpu "$choice"); fi
+    if [[ $machine == gpu ]]; then machine_args=(--gpu "$GPU"); fi
+    body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" ${machine_args[@]+"${machine_args[@]}"} "${env_args[@]}")
 
     # Write the launch down first, at its maximum cost, so a pod that exists can never be missing from the record.
     intent_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
@@ -468,9 +481,9 @@ smoke_wait() {
           delete_pod "$pod_id"
           local total report_status=0
           total=$(awk -v a="$committed" -v b="$smoke_cost" 'BEGIN { print a + b }')
-          py smoke-report --result "$tmpdir/smoke.json" --committed "$total" --price "$A100_PRICE_USD" --limit "$SMOKE_LIMIT_USD" || report_status=$?
+          py smoke-report --result "$tmpdir/smoke.json" --committed "$total" --price "$price" --limit "$SMOKE_LIMIT_USD" || report_status=$?
           [[ $report_status -eq 0 ]] || die "smoke projects the project above \$$SMOKE_LIMIT_USD (or its result could not be read); decide before pretraining"
-          append_record "$(py smoke-event --result "$tmpdir/smoke.json")"
+          append_record "$(py smoke-event --result "$tmpdir/smoke.json" --gpu "$GPU")"
           return 0
         fi
         ;; # a non-zero exit code: the result file is not there yet
