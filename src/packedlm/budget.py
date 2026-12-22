@@ -20,6 +20,7 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 
 __all__ = [
@@ -27,16 +28,19 @@ __all__ = [
     "BudgetError",
     "Launch",
     "NoHoursLeft",
+    "adopt",
     "allowed_hours",
     "billing_total",
     "check_resume",
     "committed_spend",
     "curl_config",
+    "exited_pod_ids",
     "find_volume",
     "finished_stages",
     "live_pod_ids",
     "main",
     "median_throughput",
+    "missing_secrets",
     "pod_body",
     "project_cost",
     "read_launches",
@@ -227,23 +231,74 @@ def _moment(event: Mapping[str, Any], key: str) -> datetime:
     return moment
 
 
+def _launch_from(event: Mapping[str, Any], pod_id: str) -> Launch:
+    cost = event.get("max_cost_usd")
+    if isinstance(cost, bool) or not isinstance(cost, int | float):
+        raise BudgetError(f"launch record {event.get('event')} has no max_cost_usd")
+    return Launch(pod_id, _moment(event, "started_at"), _moment(event, "deadline_at"), float(cost), None)
+
+
+PROVISIONAL = "intent:"  # pod id of a launch that was written down before RunPod answered
+
+
+def _intent_id(event: Mapping[str, Any]) -> str:
+    intent_id = event.get("intent_id")
+    if not isinstance(intent_id, str) or not intent_id:
+        raise BudgetError(f"launch record {event.get('event')} has no intent_id")
+    return intent_id
+
+
 def read_launches(lines: Sequence[str]) -> list[Launch]:
+    """The launches in the record. An ``intent`` line is written before the pod is requested and counts at its
+    maximum cost until a ``launch`` line names it (``intent_id``) or an ``intent_void`` line says no pod was made."""
     launches: dict[str, Launch] = {}
     for event in _events(lines):
         kind = event["event"]
         pod_id = event.get("pod_id")
-        if kind == "launch":
-            cost = event.get("max_cost_usd")
-            if not isinstance(pod_id, str) or isinstance(cost, bool) or not isinstance(cost, int | float):
-                raise BudgetError("launch record has no pod_id or max_cost_usd")
-            started, deadline = _moment(event, "started_at"), _moment(event, "deadline_at")
-            launches[pod_id] = Launch(pod_id, started, deadline, float(cost), None)
+        if kind == "intent":
+            intent_id = _intent_id(event)
+            launches[PROVISIONAL + intent_id] = _launch_from(event, PROVISIONAL + intent_id)
+        elif kind == "intent_void":
+            if launches.pop(PROVISIONAL + _intent_id(event), None) is None:
+                raise BudgetError(f"intent_void for an unknown intent {event.get('intent_id')}")
+        elif kind == "launch":
+            if not isinstance(pod_id, str):
+                raise BudgetError("launch record has no pod_id")
+            if "intent_id" in event:
+                launches.pop(PROVISIONAL + _intent_id(event), None)
+            launches[pod_id] = _launch_from(event, pod_id)
         elif kind == "outcome":
             if not isinstance(pod_id, str) or pod_id not in launches:
                 raise BudgetError(f"outcome for an unknown pod {pod_id}")
             old = launches[pod_id]
             launches[pod_id] = Launch(pod_id, old.started_at, old.deadline_at, old.max_cost_usd, _moment(event, "at"))
     return list(launches.values())
+
+
+def adopt(lines: Sequence[str], pods_text: str, name_prefix: str) -> list[dict[str, Any]]:
+    """``launch`` events for pods RunPod lists under a stage's name that the record has no pod id for, one per
+    waiting intent of that stage (oldest first). This is how a pod created by a request whose answer was lost
+    gets its record."""
+    events = _events(lines)
+    known = {str(e["pod_id"]) for e in events if e["event"] == "launch"}
+    provisional = {x.pod_id for x in read_launches(lines) if x.pod_id.startswith(PROVISIONAL)}
+    still_waiting = {
+        PROVISIONAL + _intent_id(e): e
+        for e in events
+        if e["event"] == "intent" and PROVISIONAL + _intent_id(e) in provisional
+    }
+    adopted: list[dict[str, Any]] = []
+    for pod in _pods(pods_text):
+        pod_id, name = str(pod["id"]), str(pod["name"])
+        if pod_id in known or pod["status"] == "TERMINATED" or not name.startswith(name_prefix):
+            continue
+        stage = name.removeprefix(name_prefix)
+        for key, intent in still_waiting.items():
+            if intent.get("stage") == stage:
+                adopted.append({**intent, "event": "launch", "pod_id": pod_id})
+                del still_waiting[key]
+                break
+    return adopted
 
 
 def finished_stages(lines: Sequence[str]) -> set[str]:
@@ -257,21 +312,55 @@ def finished_stages(lines: Sequence[str]) -> set[str]:
     }
 
 
+def _exited_cleanly(pod: Mapping[str, Any]) -> bool:
+    """``restarts.lastExitCode`` is documented as the container's most recent exit code
+    (https://api.runpod.io/v2/openapi.json, schema PodRestarts). Only the integer 0 counts: a missing, null or
+    non-integer value is not success."""
+    restarts = _as_dict(pod.get("restarts"))
+    code = restarts.get("lastExitCode") if restarts else None
+    return isinstance(code, int) and not isinstance(code, bool) and code == 0
+
+
 def reconcile(lines: Sequence[str], pods_text: str) -> list[tuple[str, str]]:
-    """``(pod_id, outcome)`` for each launch with no outcome yet whose pod has stopped: EXITED means the pod
-    stopped itself after finishing (``finished``); a pod missing from the list or TERMINATED is ``gone``."""
-    status = {str(p["id"]): str(p["status"]) for p in _pods(pods_text)}
+    """``(pod_id, outcome)`` for each launch with no outcome yet whose pod has stopped. An EXITED pod whose last
+    exit code is 0 is ``finished``; any other EXITED pod is ``stopped`` (it may have run out of time or crashed,
+    and the stage can be run again); a pod missing from the list or TERMINATED is ``gone``. A pod that is still
+    provisional (no pod id yet) is left alone."""
+    pods = {str(p["id"]): p for p in _pods(pods_text)}
     seen = {str(e["pod_id"]) for e in _events(lines) if e["event"] == "outcome"}
     result: list[tuple[str, str]] = []
     for launch in read_launches(lines):
-        if launch.pod_id in seen:
+        if launch.pod_id in seen or launch.pod_id.startswith(PROVISIONAL):
             continue
-        pod_status = status.get(launch.pod_id)
-        if pod_status == "EXITED":
-            result.append((launch.pod_id, "finished"))
-        elif pod_status is None or pod_status == "TERMINATED":
+        pod = pods.get(launch.pod_id)
+        if pod is not None and pod["status"] == "EXITED":
+            result.append((launch.pod_id, "finished" if _exited_cleanly(pod) else "stopped"))
+        elif pod is None or pod["status"] == "TERMINATED":
             result.append((launch.pod_id, "gone"))
     return result
+
+
+def exited_pod_ids(text: str, name_prefix: str) -> list[str]:
+    """Ids of this project's EXITED pods. They cost money while they exist, so the launcher deletes every one it
+    sees, on every run, until the delete works."""
+    return [str(p["id"]) for p in _pods(text) if str(p["name"]).startswith(name_prefix) and p["status"] == "EXITED"]
+
+
+def missing_secrets(text: str, names: Sequence[str]) -> list[str]:
+    """The names in ``names`` that a ``GET /v2/account/secrets`` answer does not list (names compare ignoring
+    case, as RunPod does). Values are never part of the answer."""
+    body = _load(text, "secret list")
+    secrets = _as_list(body.get("secrets"))
+    if secrets is None:
+        raise BudgetError("secret list has no 'secrets' array")
+    have: set[str] = set()
+    for raw in secrets:
+        secret = _as_dict(raw)
+        name = secret.get("name") if secret else None
+        if not isinstance(name, str):
+            raise BudgetError("secret list has an entry without a name")
+        have.add(name.lower())
+    return [name for name in names if name.lower() not in have]
 
 
 # --- curl ---------------------------------------------------------------------------------------------------------
@@ -412,6 +501,14 @@ def step_losses(lines: Sequence[str], *, first: int, last: int) -> dict[int, flo
 
 def check_resume(first_attempt: Sequence[str], second_attempt: Sequence[str], *, first: int, last: int) -> None:
     """The resumed run must log the same losses as the run it replaced, exactly: resume is bit-exact."""
+    steps = [int(_number(r, "step")) for r in _step_records(second_attempt)]
+    if not steps or steps[0] != first:
+        raise BudgetError(
+            f"the resumed run's first step record is {steps[0] if steps else 'missing'}, not {first}: "
+            "it did not continue from the checkpoint"
+        )
+    if min(steps) < first:
+        raise BudgetError(f"the resumed run logged a step below step {first}: it did not continue from the checkpoint")
     before = step_losses(first_attempt, first=first, last=last)
     after = step_losses(second_attempt, first=first, last=last)
     for step in range(first, last + 1):
@@ -458,6 +555,16 @@ def _launch_lines(path: str) -> list[str]:
         return []  # no launch has been recorded yet
 
 
+def _instant(text: str) -> datetime:
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise BudgetError(f"not a time: {text!r}") from error
+    if moment.tzinfo is None:
+        raise BudgetError(f"the time has no timezone: {text!r}")
+    return moment
+
+
 def _iso(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -476,9 +583,18 @@ def _build_parser() -> argparse.ArgumentParser:
     add("live-pods", "pods", "prefix")
     add("find-volume", "volumes", "name")
     add("reconcile", "launches", "pods")
+    add("adopt", "launches", "pods", "prefix")
+    add("exited-pods", "pods", "prefix")
+    add("intent-event", "intent-id", "stage", "started", "deadline", "max-cost", "price", "commit")
+    add("void-event", "intent-id")
+    add("to-epoch", "at")
+    add("missing-secrets", "secrets", "names")
     add("finished", "launches", "stage")
     add("add-hours", "start", "hours")
-    add("launch-event", "pod-id", "stage", "started", "deadline", "max-cost", "price", "commit")
+    launch = sub.add_parser("launch-event")
+    for flag in ("pod-id", "stage", "started", "deadline", "max-cost", "price", "commit"):
+        launch.add_argument(f"--{flag}", required=True)
+    launch.add_argument("--intent-id", default=None)
     add("outcome-event", "pod-id", "outcome", "at")
     add("smoke-event", "result")
     add("smoke-check", "first-log", "second-log", "out")
@@ -543,6 +659,11 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
     command: str = args.command
     if command == "committed":
         billed = billing_total(_text(args.pod_billing)) + billing_total(_text(args.volume_billing))
+        if billed > 0 and not Path(args.launches).exists():
+            raise BudgetError(
+                f"no launch record at {args.launches}, but billing shows ${billed:.2f} spent: "
+                "restore the file, or the cap cannot be checked"
+            )
         as_of = datetime.fromisoformat(args.now) - timedelta(hours=float(args.lag_hours))
         total = committed_spend(billed, read_launches(_launch_lines(args.launches)), as_of)
         return f"{math.ceil(total * 100) / 100:.2f}"
@@ -558,6 +679,29 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
     if command == "reconcile":
         pairs = reconcile(_launch_lines(args.launches), _text(args.pods))
         return "\n".join(f"{pod} {outcome}" for pod, outcome in pairs)
+    if command == "adopt":
+        return "\n".join(
+            json.dumps(e, sort_keys=True) for e in adopt(_launch_lines(args.launches), _text(args.pods), args.prefix)
+        )
+    if command == "exited-pods":
+        return "\n".join(exited_pod_ids(_text(args.pods), args.prefix))
+    if command == "intent-event":
+        return _event_json(
+            event="intent",
+            intent_id=args.intent_id,
+            stage=args.stage,
+            started_at=args.started,
+            deadline_at=args.deadline,
+            max_cost_usd=float(args.max_cost),
+            price_usd_per_hour=float(args.price),
+            commit=args.commit,
+        )
+    if command == "void-event":
+        return _event_json(event="intent_void", intent_id=args.intent_id)
+    if command == "to-epoch":
+        return str(int(_instant(args.at).timestamp()))
+    if command == "missing-secrets":
+        return "\n".join(missing_secrets(_text(args.secrets), args.names.split(",")))
     if command == "finished":
         return "yes" if args.stage in finished_stages(_launch_lines(args.launches)) else "no"
     if command == "add-hours":
@@ -565,6 +709,7 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
     if command == "launch-event":
         return _event_json(
             event="launch",
+            **({"intent_id": args.intent_id} if args.intent_id else {}),
             pod_id=args.pod_id,
             stage=args.stage,
             started_at=args.started,

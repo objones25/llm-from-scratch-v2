@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 #
 # pod_entry.sh: runs inside the RunPod pod, started by scripts/launch.sh from the exact pushed commit.
-# Installs from uv.lock, runs one stage, restarts training at most 3 times, keeps logs on the volume, and
-# deletes the pod when it fails. After a successful stage it exits 0, which stops the pod (RunPod restart
-# policy NEVER); launch.sh then sees the stopped pod, records the stage as finished and deletes it.
+# Installs from uv.lock, checks torch and the GPU, runs one stage, restarts training at most 3 times, keeps logs
+# on the volume, and deletes the pod when it fails and when it succeeds (smoke excepted: launch.sh reads the result,
+# then deletes it). If the delete on success fails, the script exits 0, RunPod reports the stopped pod with exit
+# code 0 (restart policy NEVER), and launch.sh records the stage as finished and deletes the pod.
 # bash-target: 3.2
 
 # shellcheck disable=SC2310,SC2312 # every command whose failure matters is checked explicitly (|| die / || fail), so set -e is a backstop here, not the plan
 set -Eeuo pipefail
 
 readonly MAX_RESTARTS=3
-readonly DEADLINE_MARGIN_S=300
+readonly DEADLINE_MARGIN_S=600 # before the pod's stop time: SIGTERM so training saves a checkpoint, with time to spare
 readonly UV_VERSION=0.13.7
 readonly SMOKE_KILL_STEP=120
 readonly SMOKE_STEPS=200
 readonly SMOKE_RESULT_WAIT_S=${PACKEDLM_SMOKE_RESULT_WAIT_S:-1200}
 
+# OLD_WEIGHTS_*: the converted old checkpoint, public on Hugging Face. The revision and the digest of
+# model.safetensors are pinned, so the cross-check cannot run against a changed file.
+readonly OLD_WEIGHTS_REPO=objones25/llm-from-scratch-479m-v1
+readonly OLD_WEIGHTS_REVISION=1e2c0c569025b34ba7a386dd7aafd6f749644a23
+readonly OLD_WEIGHTS_SHA256=b32be3dc6b47d2d294bd0d17b1440f7bbc5424f13b62fa360ee8b904ca4d296e
+
 stage=${PACKEDLM_STAGE:?PACKEDLM_STAGE is not set}
 workspace=${PACKEDLM_WORKSPACE:-/workspace}
 poll_s=${PACKEDLM_POLL_SECONDS:-5}
-allowed_s=${PACKEDLM_SECONDS_ALLOWED:?PACKEDLM_SECONDS_ALLOWED is not set}
+# The same instant as the pod's stopAt, as epoch seconds: it does not move with how long the pod took to start.
+deadline_epoch=${PACKEDLM_DEADLINE_EPOCH:?PACKEDLM_DEADLINE_EPOCH is not set}
 started_s=$(date +%s)
-deadline_s=$((started_s + allowed_s - DEADLINE_MARGIN_S))
+deadline_s=$((${deadline_epoch//[!0-9]/0} - DEADLINE_MARGIN_S)) # a non-number is refused in main, before this is used
+repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 data=$workspace/data
 runs=$workspace/runs
 logs=$workspace/logs
@@ -36,7 +45,7 @@ delete_self() {
     return 0
   fi
   printf 'url = "https://api.runpod.io/v2/pods/%s"\nrequest = "DELETE"\nheader = "Authorization: Bearer %s"\n' "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" \
-    | curl --silent --max-time 30 --config - >/dev/null || log "the delete request failed; RunPod will stop the pod at its stop time"
+    | curl --silent --fail --max-time 30 --config - >/dev/null || log "the delete request failed; RunPod will stop the pod at its stop time"
 }
 
 fail() {
@@ -65,7 +74,7 @@ train_cmd() {
   shift 2
   local data_dir=$data/pretrain
   if [[ $which == sft ]]; then data_dir=$data/sft; fi
-  train_command=(uv run python -m packedlm.train "$which" --data "$data_dir" --checkpoints "$run_dir" --validation "$data/validation")
+  train_command=(uv run python -m packedlm.train "$which" --data "$data_dir" --checkpoints "$run_dir" --validation "$data/validation" --require-cuda)
   if [[ $which == sft ]]; then train_command+=(--init "$runs/pretrain/final"); fi
   if [[ -n ${PACKEDLM_DOLLARS_PER_HOUR:-} ]]; then train_command+=(--dollars-per-hour "$PACKEDLM_DOLLARS_PER_HOUR"); fi
   if [[ -n ${PACKEDLM_THROUGHPUT_BASELINE:-} ]]; then train_command+=(--throughput-baseline "$PACKEDLM_THROUGHPUT_BASELINE"); fi
@@ -117,6 +126,11 @@ install_project() {
   uv sync --locked || fail "uv sync --locked failed; uv.lock does not match pyproject.toml or is unreadable"
 }
 
+# Before any paid GPU work: the installed torch is the locked one, and one CUDA GPU is visible.
+check_gpu_environment() {
+  uv run python -m packedlm.envcheck --lock "$repo_root/uv.lock" || fail "the GPU environment check failed (torch version or CUDA)"
+}
+
 stage_prepare() {
   local part
   for part in validation pretrain sft; do
@@ -150,7 +164,7 @@ stage_smoke() {
     sleep "$poll_s"
   done
   kill -9 "$pid" 2>/dev/null || true
-  pkill -KILL -f "packedlm.train.*$dir" 2>/dev/null || true
+  pkill -KILL -f "[p]ackedlm.train.*$dir" 2>/dev/null || true
   wait "$pid" 2>/dev/null || true
   child=''
   log "killed training with SIGKILL after step $SMOKE_KILL_STEP; resuming"
@@ -161,10 +175,27 @@ stage_smoke() {
   sleep "$SMOKE_RESULT_WAIT_S"
 }
 
+# sha256_of FILE: the digest, with whichever tool this machine has (sha256sum on Linux, shasum on macOS)
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  else
+    shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# The old weights on the volume must be the pinned revision with the pinned digest, whether just downloaded or
+# found from an earlier run.
+verify_old_weights() {
+  local dir=$1 digest
+  [[ -e $dir/.revision && $(<"$dir/.revision") == "$OLD_WEIGHTS_REVISION" ]] || fail "$dir is not the pinned revision $OLD_WEIGHTS_REVISION (its .revision file differs or is missing); remove the folder and rerun"
+  digest=$(sha256_of "$dir/model.safetensors") || fail "could not hash $dir/model.safetensors"
+  [[ $digest == "$OLD_WEIGHTS_SHA256" ]] || fail "$dir/model.safetensors has sha256 $digest, not the pinned $OLD_WEIGHTS_SHA256"
+}
+
 # evaluate: first the old-protocol cross-check (ruling R28): the old checkpoint and the new base weights each get
 # the old run's validation loss at batch 32, in fp32 and in bf16 autocast, so the two numbers can be compared on
 # the same terms. Then the full evaluations of the new models.
-OLD_WEIGHTS_REPO=objones25/llm-from-scratch-479m-v1 # the old checkpoint, converted; public, weights only
 OLD_PROTOCOL_BATCH_SIZE=32
 
 old_protocol_check() { # old_protocol_check WEIGHTS_DIR NAME
@@ -178,8 +209,10 @@ stage_evaluate() {
   local old=$workspace/old-v1
   mkdir -p "$workspace/eval"
   if [[ ! -e $old/model.safetensors ]]; then
-    uv run hf download "$OLD_WEIGHTS_REPO" --local-dir "$old" || fail "could not download the old weights from $OLD_WEIGHTS_REPO"
+    uv run hf download "$OLD_WEIGHTS_REPO" config.json model.safetensors tokenizer.json --revision "$OLD_WEIGHTS_REVISION" --local-dir "$old" || fail "could not download the old weights from $OLD_WEIGHTS_REPO"
+    printf '%s\n' "$OLD_WEIGHTS_REVISION" >"$old/.revision"
   fi
+  verify_old_weights "$old"
   old_protocol_check "$old" old
   old_protocol_check "$runs/pretrain/final" new
   uv run python -m packedlm.evaluate --weights "$runs/pretrain/final" --out "$workspace/eval/base.json" --kind base --validation "$data/validation" || fail "evaluate base failed"
@@ -187,19 +220,38 @@ stage_evaluate() {
 }
 
 main() {
-  mkdir -p "$logs" "$data" "$runs"
+  mkdir -p "$logs" "$data" "$runs" "$workspace/stages"
   exec > >(tee -a "$logs/$stage-$started_s.log") 2>&1
   rm -f "$workspace/stop.requested"
-  log "starting from commit ${PACKEDLM_COMMIT:-unknown}, $allowed_s s allowed"
+  [[ $deadline_epoch =~ ^[0-9]+$ ]] || fail "PACKEDLM_DEADLINE_EPOCH must be epoch seconds, got '$deadline_epoch'"
+  log "starting from commit ${PACKEDLM_COMMIT:-unknown}, $((deadline_epoch - started_s)) s until the pod's stop time"
+  if [[ $stage != smoke && -e $workspace/stages/$stage.done ]]; then
+    log "stage $stage already finished on this volume; nothing to do"
+    delete_self
+    exit 0
+  fi
   install_project
   case $stage in
     prepare) stage_prepare ;;
-    smoke) stage_smoke ;;
-    pretrain | sft) stage_train "$stage" ;;
-    evaluate) stage_evaluate ;;
+    smoke)
+      check_gpu_environment
+      stage_smoke
+      ;;
+    pretrain | sft)
+      check_gpu_environment
+      stage_train "$stage"
+      ;;
+    evaluate)
+      check_gpu_environment
+      stage_evaluate
+      ;;
     *) fail "unknown stage $stage" ;;
   esac
   log "done"
+  if [[ $stage != smoke ]]; then
+    : >"$workspace/stages/$stage.done"
+    delete_self # if this fails the script still exits 0, and RunPod reports a clean exit for launch.sh to find
+  fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

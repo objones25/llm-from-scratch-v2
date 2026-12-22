@@ -700,6 +700,32 @@ def test_main_sends_the_json_log_to_train_log_jsonl_in_the_run_folder(tmp_path, 
     assert configured["log_file"] == str(tmp_path / "c" / "train.log.jsonl")
 
 
+def test_require_cuda_refuses_to_train_on_the_cpu(inputs, tmp_path, wandb_runs, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    with pytest.raises(CheckFailed, match="CUDA"):
+        train(CFG, MODEL, _paths(inputs, tmp_path), options=dataclasses.replace(OPTIONS, require_cuda=True))
+
+    assert wandb_runs == []  # refused before any run was started
+
+
+def test_main_passes_require_cuda_through(tmp_path, monkeypatch):
+    seen: dict[str, Any] = {}
+
+    def fake_train(cfg: TrainConfig, model_cfg: ModelConfig, paths: TrainPaths, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        return train_module.TrainState(2, 1.0, "h", "d", "r")
+
+    monkeypatch.setattr(train_module, "train", fake_train)
+    monkeypatch.setattr(train_module, "configure", lambda **_: {})
+    argv = ["pretrain", "--data", "d", "--checkpoints", str(tmp_path / "c"), "--validation", "v"]
+
+    train_module.main(argv)
+    assert seen["options"].require_cuda is False
+    train_module.main([*argv, "--require-cuda"])
+    assert seen["options"].require_cuda is True
+
+
 def test_main_returns_nonzero_when_the_loss_is_not_finite(tmp_path, monkeypatch):
     def fake_train(*args: Any, **kwargs: Any) -> Any:
         raise FloatingPointError("loss is not finite at step 9: nan")

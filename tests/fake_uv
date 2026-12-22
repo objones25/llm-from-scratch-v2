@@ -26,6 +26,17 @@ module=$3
 shift 3
 case $module in
   packedlm.budget) PYTHONPATH="$FAKE_SRC" exec "$PACKEDLM_PYTHON" -m packedlm.budget "$@" ;;
+  packedlm.prepare)
+    printf '%s\n' "$*" >>"$state/prepare_calls.log"
+    exit 0
+    ;;
+  packedlm.envcheck)
+    printf '%s\n' "$*" >>"$state/envcheck_calls.log"
+    if [[ -n ${FAKE_ENV_FAIL-} ]]; then
+      echo "envcheck: CUDA is not available" >&2; exit 1
+    fi
+    exit 0
+    ;;
   packedlm.evaluate)
     printf '%s\n' "$*" >>"$state/evaluate_calls.log"
     exit 0
@@ -60,7 +71,7 @@ if [[ -n ${FAKE_REQUEST_STOP-} ]]; then
 fi
 
 step=0
-if [[ -e $dir/checkpoint ]]; then step=$(cat "$dir/checkpoint"); fi
+if [[ -e $dir/checkpoint && -z ${FAKE_NO_RESUME-} ]]; then step=$(cat "$dir/checkpoint"); fi
 resumed=0
 if [[ -e $state/hung ]]; then resumed=1; fi
 while ((step < last)); do

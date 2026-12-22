@@ -22,6 +22,7 @@ setup() {
   printf '{"networkVolumes": [{"id": "vol-existing", "name": "packedlm-v2", "size": 60, "dataCenter": "US-9", "type": "STANDARD"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/volumes.json"
   set_billing 0
   printf '{"id": "pod-new", "name": "packedlm-x", "status": "PROVISIONING", "cost": 1.0}' >"$FAKE_STATE/created_pod.json"
+  printf '{"secrets": [{"id": "s1", "name": "WANDB_API_KEY"}, {"id": "s2", "name": "HF_TOKEN"}]}' >"$FAKE_STATE/secrets.json"
   printf '{"stdout": "", "stderr": "", "exitCode": 1, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
 
   git -C "$ROOT" init -q -b main
@@ -34,7 +35,7 @@ setup() {
   git -C "$ROOT" push -q origin main
 
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
-  export FAKE_STATE
+  export FAKE_STATE FAKE_LAUNCHES="$ROOT/.launches.jsonl"
   export PACKEDLM_PYTHON="$PROJECT/.venv/bin/python"
   export PACKEDLM_REPO_URL=https://github.com/example/repo.git
   export PACKEDLM_DATA_CENTER=US-1
@@ -139,7 +140,7 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
 
 @test "an exited pod is recorded as finished and removed" {
   printf '{"event": "launch", "pod_id": "p1", "stage": "sft", "started_at": "2026-12-22T12:00:00Z", "deadline_at": "2026-12-26T12:00:00Z", "max_cost_usd": 20.0}\n' >"$ROOT/.launches.jsonl"
-  printf '{"pods": [{"id": "p1", "name": "packedlm-sft", "status": "EXITED"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  printf '{"pods": [{"id": "p1", "name": "packedlm-sft", "status": "EXITED", "restarts": {"policy": "NEVER", "lastExitCode": 0}}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
   typed sft sft
   [ "$status" -eq 0 ]
   [[ $output == *"already finished"* ]]
@@ -379,4 +380,183 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
 @test "help prints usage and exits 0" {
   run -0 /bin/bash "$LAUNCH" --help
   [[ $output == *"Usage:"* ]]
+}
+
+# ---- fix round 1: write-ahead launches, real completion, absolute deadline, pod checks ----
+
+no_pods() { printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"; }
+
+pod_list() { # pod_list JSON_OF_PODS
+  printf '{"pods": [%s], "pagination": {"hasNextPage": false, "nextCursor": null}}' "$1"
+}
+
+record_launch() { # record_launch POD_ID STAGE
+  printf '{"event": "launch", "pod_id": "%s", "stage": "%s", "started_at": "2026-12-22T12:00:00Z", "deadline_at": "2026-12-26T12:00:00Z", "max_cost_usd": 20.0}\n' "$1" "$2" >>"$ROOT/.launches.jsonl"
+}
+
+@test "the launch is written down before the pod is requested, and the pod id completes the record" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_STATE/intents_at_create")" -eq 1 ]
+  grep -q '"event": "intent"' "$ROOT/.launches.jsonl"
+  grep -q '"event": "launch".*"intent_id"\|"intent_id".*"event": "launch"' "$ROOT/.launches.jsonl"
+  grep -q '"pod_id": "pod-new"' "$ROOT/.launches.jsonl"
+}
+
+@test "a create request that times out leaves its intent counting at the maximum cost" {
+  record_smoke
+  : >"$FAKE_STATE/create_timeout"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  grep -q '"event": "intent"' "$ROOT/.launches.jsonl"
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"committed: \$208.05"* ]]
+}
+
+@test "a create request that fails finds and deletes the pod it made anyway, and records it" {
+  record_smoke
+  printf '500' >"$FAKE_STATE/create_error"
+  pod_list '{"id": "pod-ghost", "name": "packedlm-pretrain", "status": "RUNNING"}' >"$FAKE_STATE/pods_after_create.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-ghost"* ]]
+  grep -q '"pod_id": "pod-ghost"' "$ROOT/.launches.jsonl"
+  grep -q '"outcome": "gone"' "$ROOT/.launches.jsonl"
+}
+
+@test "a created pod whose answer cannot be read is found by listing, deleted and recorded" {
+  record_smoke
+  printf '{"unexpected": true}' >"$FAKE_STATE/created_pod.json"
+  pod_list '{"id": "pod-ghost", "name": "packedlm-pretrain", "status": "RUNNING"}' >"$FAKE_STATE/pods_after_create.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-ghost"* ]]
+  grep -q '"pod_id": "pod-ghost"' "$ROOT/.launches.jsonl"
+}
+
+@test "a refused create with no pod made stops counting" {
+  record_smoke
+  printf '400' >"$FAKE_STATE/create_error"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  grep -q '"event": "intent_void"' "$ROOT/.launches.jsonl"
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"committed: \$0.00"* ]]
+}
+
+@test "a pod that appears later for an unanswered request is recorded by the next run" {
+  record_smoke
+  : >"$FAKE_STATE/create_timeout"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  rm -f "$FAKE_STATE/create_timeout"
+  pod_list '{"id": "pod-late", "name": "packedlm-pretrain", "status": "RUNNING"}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" status
+  grep -q '"pod_id": "pod-late"' "$ROOT/.launches.jsonl"
+  [[ $output == *"running pods: pod-late"* ]]
+}
+
+@test "an exited pod with a non-zero exit code is not finished, and is still deleted" {
+  record_launch p1 sft
+  pod_list '{"id": "p1", "name": "packedlm-sft", "status": "EXITED", "restarts": {"policy": "NEVER", "lastExitCode": 1}}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $(calls) == *"DELETE /v2/pods/p1"* ]]
+  grep -q '"outcome": "stopped"' "$ROOT/.launches.jsonl"
+  ! grep -q '"outcome": "finished"' "$ROOT/.launches.jsonl"
+  [[ $output == *"stage sft finished: no"* ]]
+}
+
+@test "an exited pod without a recorded exit code is not finished" {
+  record_launch p1 sft
+  pod_list '{"id": "p1", "name": "packedlm-sft", "status": "EXITED"}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"stage sft finished: no"* ]]
+}
+
+@test "a stopped pod whose delete failed is deleted again by the next run, with one outcome recorded" {
+  record_launch p1 sft
+  pod_list '{"id": "p1", "name": "packedlm-sft", "status": "EXITED", "restarts": {"policy": "NEVER", "lastExitCode": 0}}' >"$FAKE_STATE/pods.json"
+  printf '/v2/pods/p1' >"$FAKE_STATE/fail_path"
+  run /bin/bash "$LAUNCH" status
+  [ "$status" -ne 0 ]
+  rm -f "$FAKE_STATE/fail_path"
+  : >"$FAKE_STATE/calls.log"
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $(calls) == *"DELETE /v2/pods/p1"* ]]
+  [ "$(grep -c '"event": "outcome"' "$ROOT/.launches.jsonl")" -eq 1 ]
+}
+
+@test "the pod gets the absolute stop time as an epoch, the same instant as stopAt" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  expected=$("$PACKEDLM_PYTHON" -c 'import sys
+from datetime import datetime
+print(int(datetime.fromisoformat(sys.argv[1]).timestamp()))' "$(body_field stopAt)")
+  [[ $(body_field env.PACKEDLM_DEADLINE_EPOCH) == "$expected" ]]
+  [[ $(body_field env) != *PACKEDLM_SECONDS_ALLOWED* ]]
+}
+
+@test "refuses when a RunPod secret is missing, naming it" {
+  record_smoke
+  printf '{"secrets": [{"id": "s1", "name": "WANDB_API_KEY"}]}' >"$FAKE_STATE/secrets.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"HF_TOKEN"* ]]
+  [[ $output == *"secrets"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "refuses a repository URL that carries a user name or password" {
+  record_smoke
+  PACKEDLM_REPO_URL=https://user:pass@github.com/example/repo.git run /bin/bash "$LAUNCH" --dry-run pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"credentials"* ]]
+  [[ $output != *"pass@"* ]]
+}
+
+@test "refuses while another launch holds the lock, and releases the lock afterwards" {
+  record_smoke
+  mkdir "$ROOT/.launches.jsonl.lock"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"another launch"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+  rmdir "$ROOT/.launches.jsonl.lock"
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [ ! -e "$ROOT/.launches.jsonl.lock" ]
+}
+
+@test "a pod that started while the confirmation was pending stops the launch" {
+  record_smoke
+  pod_list '{"id": "pod-sneaky", "name": "packedlm-sft", "status": "RUNNING"}' >"$FAKE_STATE/pods.2.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"pod-sneaky"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "a pod price that is not a number is deleted and refused" {
+  record_smoke
+  printf '{"id": "pod-new", "name": "packedlm-x", "status": "PROVISIONING", "cost": "cheap"}' >"$FAKE_STATE/created_pod.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+}
+
+@test "a missing launch record is an error when billing shows spend" {
+  record_smoke
+  rm -f "$ROOT/.launches.jsonl"
+  set_billing 12.5
+  run /bin/bash "$LAUNCH" status
+  [ "$status" -ne 0 ]
+  [[ $output == *"no launch record"* ]]
+}
+
+@test "stop's pkill pattern cannot match its own shell" {
+  pod_list '{"id": "pod-live", "name": "packedlm-sft", "status": "RUNNING"}' >"$FAKE_STATE/pods.json"
+  PACKEDLM_POLL_SECONDS=0 run -0 /bin/bash "$LAUNCH" stop
+  grep -qF '[p]ackedlm.train' "$FAKE_STATE"/body.*
 }

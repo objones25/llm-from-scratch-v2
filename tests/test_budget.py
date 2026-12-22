@@ -318,7 +318,7 @@ def test_reconcile_names_launches_whose_pod_is_gone_or_exited_and_ignores_live_o
     pods = {
         "pods": [
             _pod("p1", "packedlm-pretrain", "RUNNING"),
-            _pod("p2", "packedlm-pretrain", "EXITED"),
+            _exited("p2", 0),  # finished means a clean exit; EXITED alone no longer does
             _pod("p4", "packedlm-pretrain", "TERMINATED"),
         ]
     }
@@ -558,3 +558,231 @@ def test_runpodctl_pod_create_has_no_flag_for_a_stop_time():
 
     assert "ssh" in flags
     assert [f for f in flags if any(w in f for w in ("stop", "terminate", "expire", "ttl")) or f == "timeout"] == []
+
+
+# --- write-ahead launches ---------------------------------------------------------------------------------------
+
+
+def _intent(intent_id: str = "i1", stage: str = "pretrain", max_cost: float = 210.0) -> str:
+    return _event(
+        event="intent",
+        intent_id=intent_id,
+        stage=stage,
+        started_at="2026-12-22T12:00:00Z",
+        deadline_at="2026-12-26T12:00:00Z",
+        max_cost_usd=max_cost,
+        price_usd_per_hour=2.19,
+        commit="abc",
+    )
+
+
+def test_an_intent_with_no_pod_yet_counts_at_its_maximum_cost():
+    launches = budget.read_launches([_intent(max_cost=99.0)])
+
+    assert [(x.pod_id, x.ended_at) for x in launches] == [("intent:i1", None)]
+    assert launches[0].max_cost_usd == pytest.approx(99.0)
+
+
+def test_the_launch_that_names_an_intent_replaces_it_instead_of_counting_twice():
+    launch = _event(
+        event="launch",
+        intent_id="i1",
+        pod_id="p1",
+        stage="pretrain",
+        started_at="2026-12-22T12:00:00Z",
+        deadline_at="2026-12-26T12:00:00Z",
+        max_cost_usd=210.0,
+    )
+
+    launches = budget.read_launches([_intent(), launch])
+
+    assert [x.pod_id for x in launches] == ["p1"]
+
+
+def test_a_voided_intent_stops_counting():
+    assert budget.read_launches([_intent(), _event(event="intent_void", intent_id="i1")]) == []
+
+
+def test_voiding_an_unknown_intent_raises():
+    with pytest.raises(BudgetError, match="unknown intent"):
+        budget.read_launches([_event(event="intent_void", intent_id="nope")])
+
+
+def test_an_intent_missing_its_cost_raises():
+    broken = json.loads(_intent())
+    del broken["max_cost_usd"]
+
+    with pytest.raises(BudgetError, match="max_cost_usd"):
+        budget.read_launches([json.dumps(broken)])
+
+
+def test_a_pod_that_the_launcher_never_recorded_is_adopted_by_the_matching_intent():
+    pods = json.dumps({"pods": [_pod("p9", "packedlm-pretrain", "RUNNING")]})
+
+    adopted = budget.adopt([_intent()], pods, "packedlm-")
+
+    assert [(e["event"], e["pod_id"], e["intent_id"], e["stage"]) for e in adopted] == [
+        ("launch", "p9", "i1", "pretrain")
+    ]
+    assert adopted[0]["max_cost_usd"] == pytest.approx(210.0)
+
+
+def test_adoption_ignores_pods_of_another_stage_known_pods_and_terminated_pods():
+    known = _event(
+        event="launch",
+        pod_id="p1",
+        stage="sft",
+        started_at="2026-12-22T12:00:00Z",
+        deadline_at="2026-12-26T12:00:00Z",
+        max_cost_usd=1.0,
+    )
+    pods = json.dumps(
+        {
+            "pods": [
+                _pod("p1", "packedlm-pretrain", "RUNNING"),
+                _pod("p2", "packedlm-sft", "RUNNING"),
+                _pod("p3", "packedlm-pretrain", "TERMINATED"),
+            ]
+        }
+    )
+
+    assert budget.adopt([known, _intent()], pods, "packedlm-") == []
+
+
+def test_one_pod_is_adopted_by_one_intent_only():
+    pods = json.dumps({"pods": [_pod("p9", "packedlm-pretrain", "RUNNING")]})
+
+    adopted = budget.adopt([_intent("i1"), _intent("i2")], pods, "packedlm-")
+
+    assert [e["intent_id"] for e in adopted] == ["i1"]
+
+
+def test_an_intent_alone_in_the_record_is_not_a_finished_stage():
+    assert budget.finished_stages([_intent()]) == set()
+
+
+# --- what counts as finished ----------------------------------------------------------------------------------------
+
+
+def _exited(pod_id: str, exit_code: object, *, with_restarts: bool = True) -> dict[str, object]:
+    pod: dict[str, object] = _pod(pod_id, "packedlm-pretrain", "EXITED")
+    if with_restarts:
+        pod["restarts"] = {"policy": "NEVER", "lastExitCode": exit_code}
+    return pod
+
+
+@pytest.mark.parametrize(
+    ("pod", "outcome"),
+    [
+        (_exited("p1", 0), "finished"),
+        (_exited("p1", 1), "stopped"),
+        (_exited("p1", 143), "stopped"),
+        (_exited("p1", None), "stopped"),
+        (_exited("p1", "0"), "stopped"),
+        (_exited("p1", False), "stopped"),
+        (_exited("p1", 0, with_restarts=False), "stopped"),
+    ],
+)
+def test_an_exited_pod_is_finished_only_when_its_last_exit_code_is_zero(pod: dict[str, object], outcome: str):
+    assert budget.reconcile([LAUNCH_EVENT], json.dumps({"pods": [pod]})) == [("p1", outcome)]
+
+
+def test_exited_pods_of_this_project_are_listed_so_a_failed_delete_is_retried():
+    pods = {
+        "pods": [
+            _pod("a", "packedlm-pretrain", "EXITED"),
+            _pod("b", "packedlm-sft", "RUNNING"),
+            _pod("c", "other-pod", "EXITED"),
+            _pod("d", "packedlm-sft", "EXITED"),
+        ]
+    }
+
+    assert budget.exited_pod_ids(json.dumps(pods), "packedlm-") == ["a", "d"]
+
+
+# --- the smoke resume must be a real resume ---------------------------------------------------------------------------
+
+
+def test_a_restart_from_step_one_is_not_a_resume_even_if_the_losses_agree():
+    first = [_step(s, 3.0 - s / 100) for s in range(1, 121)]
+    second = [_step(s, 3.0 - s / 100) for s in range(1, 121)]
+
+    with pytest.raises(BudgetError, match="first step"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+def test_a_resumed_log_that_starts_at_the_first_step_after_the_checkpoint_passes_and_one_step_late_does_not():
+    first = [_step(s, 1.0) for s in range(1, 121)]
+
+    assert budget.check_resume(first, [_step(s, 1.0) for s in range(101, 121)], first=101, last=120) is None
+    with pytest.raises(BudgetError, match="first step record is 102, not 101"):
+        budget.check_resume(first, [_step(s, 1.0) for s in range(102, 121)], first=101, last=120)
+
+
+def test_a_resume_that_differs_only_at_the_last_step_is_caught():
+    first = [_step(s, 1.0) for s in range(1, 121)]
+    second = [_step(s, 1.0 if s < 120 else 1.5) for s in range(101, 121)]
+
+    with pytest.raises(BudgetError, match="step 120"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+def test_a_resumed_log_with_a_lower_step_later_in_the_log_is_refused():
+    first = [_step(s, 1.0) for s in range(1, 121)]
+    second = [_step(s, 1.0) for s in [*range(101, 121), 50]]
+
+    with pytest.raises(BudgetError, match="below step 101"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+# --- smaller checks -----------------------------------------------------------------------------------------------
+
+
+def test_committed_refuses_a_missing_launch_file_when_billing_shows_spend(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    billing = tmp_path / "billing.json"
+    billing.write_text(BILLING)
+    volumes = tmp_path / "volumes.json"
+    volumes.write_text(BILLING.replace("12.34", "0"))
+    argv = ["committed", "--launches", str(tmp_path / "nope.jsonl"), "--pod-billing", str(billing)]
+    argv += ["--volume-billing", str(volumes), "--now", "2026-12-23T00:00:00Z", "--lag-hours", "2"]
+
+    code = budget.main(argv)
+
+    assert code == 2
+    assert "no launch record" in capsys.readouterr().err
+
+
+def test_committed_accepts_a_missing_launch_file_when_nothing_was_billed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    zero = tmp_path / "zero.json"
+    zero.write_text(BILLING.replace("12.34", "0"))
+    argv = ["committed", "--launches", str(tmp_path / "nope.jsonl"), "--pod-billing", str(zero)]
+    argv += ["--volume-billing", str(zero), "--now", "2026-12-23T00:00:00Z", "--lag-hours", "2"]
+
+    assert budget.main(argv) == 0
+    assert capsys.readouterr().out.strip() == "0.00"
+
+
+def test_an_instant_becomes_epoch_seconds(capsys: pytest.CaptureFixture[str]):
+    assert budget.main(["to-epoch", "--at", "2026-12-22T12:00:00Z"]) == 0
+    assert capsys.readouterr().out.strip() == str(int(T0.timestamp()))
+
+
+def test_an_instant_without_a_timezone_is_refused_for_epoch(capsys: pytest.CaptureFixture[str]):
+    assert budget.main(["to-epoch", "--at", "2026-12-22T12:00:00"]) == 2
+    assert "timezone" in capsys.readouterr().err
+
+
+def test_missing_secrets_are_named_ignoring_case():
+    text = json.dumps({"secrets": [{"id": "1", "name": "wandb_api_key"}, {"id": "2", "name": "OTHER"}]})
+
+    assert budget.missing_secrets(text, ["WANDB_API_KEY", "HF_TOKEN"]) == ["HF_TOKEN"]
+
+
+@pytest.mark.parametrize("text", ["", "[]", "{}", '{"secrets": [{"id": 1}]}'])
+def test_an_unreadable_secret_list_raises_instead_of_looking_empty(text: str):
+    with pytest.raises(BudgetError, match="secret"):
+        budget.missing_secrets(text, ["A"])

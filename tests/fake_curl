@@ -7,10 +7,14 @@ set -euo pipefail
 state=${FAKE_STATE:?FAKE_STATE must name the fake RunPod state folder}
 out=''
 want_code=0
+fail_on_http_error=0
 while (($# > 0)); do
   case $1 in
     -o | --output)
       out=$2; shift
+      ;;
+    -f | --fail)
+      fail_on_http_error=1
       ;;
     -w | --write-out)
       want_code=1; shift
@@ -35,13 +39,28 @@ printf '%s\n' "$config" >"$state/last_config"
 code=200
 reply='{}'
 case "$method $path" in
-  "GET /v2/pods") reply=$(cat "$state/pods.json") ;;
+  "GET /v2/pods")
+    # pods.N.json, when it exists, answers the Nth listing; pods.json answers the rest
+    gets=$(($(cat "$state/pod_gets" 2>/dev/null || echo 0) + 1))
+    printf '%s' "$gets" >"$state/pod_gets"
+    if [[ -e $state/pods.$gets.json ]]; then reply=$(cat "$state/pods.$gets.json"); else reply=$(cat "$state/pods.json"); fi
+    ;;
+  "GET /v2/account/secrets") reply=$(cat "$state/secrets.json") ;;
   "GET /v2/network-volumes") reply=$(cat "$state/volumes.json") ;;
   "GET /v2/billing/pods") reply=$(cat "$state/billing_pods.json") ;;
   "GET /v2/billing/network-volumes") reply=$(cat "$state/billing_volumes.json") ;;
   "POST /v2/pods")
-    code=201
-    reply=$(cat "$state/created_pod.json")
+    # how many intent lines the launcher had already written when the create request arrived
+    if [[ -n ${FAKE_LAUNCHES-} && -e $FAKE_LAUNCHES ]]; then grep -c '"event": "intent"' "$FAKE_LAUNCHES" >"$state/intents_at_create" || true; fi
+    if [[ -e $state/pods_after_create.json ]]; then cat "$state/pods_after_create.json" >"$state/pods.json"; fi
+    if [[ -e $state/create_timeout ]]; then exit 28; fi
+    if [[ -e $state/create_error ]]; then
+      code=$(cat "$state/create_error")
+      reply='{"error": "refused"}'
+    else
+      code=201
+      reply=$(cat "$state/created_pod.json")
+    fi
     ;;
   "POST /v2/network-volumes")
     code=201
@@ -66,6 +85,7 @@ if [[ -e $state/fail_path && $path == "$(cat "$state/fail_path")" ]]; then
   reply='{"error": "boom"}'
 fi
 
+if ((fail_on_http_error && code >= 400)); then exit 22; fi
 if [[ -n $out ]]; then printf '%s' "$reply" >"$out"; else printf '%s' "$reply"; fi
 if ((want_code)); then printf '%s' "$code"; fi
 exit 0

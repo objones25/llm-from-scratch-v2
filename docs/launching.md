@@ -6,7 +6,10 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 
 ## Prerequisites
 
-- macOS or Linux with bash 3.2 or later, `git` and `curl`.
+- macOS or Linux with bash 3.2 or later, `git` and `curl`. The launcher needs them on your machine. The pod needs
+  them too (it clones the repository with `git` and deletes itself with `curl`): the first thing the pod's start
+  command does is check that both exist, and it deletes the pod if either is missing. I have not confirmed that
+  the pinned image includes them; the first real launch will show.
 - The project environment: run `uv sync --locked` once. The launcher uses `.venv/bin/python` (Python 3.11 or
   later; the project pins 3.13). Set `PACKEDLM_PYTHON` to use another interpreter.
 - A `.env` file in the repository root, copied from `.env.example`, with these variable names filled in:
@@ -28,16 +31,16 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 ## Stage order
 
 ```
-launch.sh secrets
-launch.sh prepare
-launch.sh smoke
-launch.sh pretrain
-launch.sh sft
-launch.sh evaluate
+scripts/launch.sh secrets
+scripts/launch.sh prepare
+scripts/launch.sh smoke
+scripts/launch.sh pretrain
+scripts/launch.sh sft
+scripts/launch.sh evaluate
 ```
 
 Add `--dry-run` before any command to print what it would create and its maximum cost without creating anything
-(it still reads RunPod billing, which is free).
+(it still reads RunPod billing, the secret list and the pod list, all read-only requests).
 
 | Command | What it does | Machine | Maximum cost on an untouched budget |
 |---|---|---|---|
@@ -60,14 +63,31 @@ so a script or an agent cannot launch a pod. `delete-volume` asks you to type th
 
 ## The spending cap
 
-The cap is $250 for the whole project (success criterion 5 in the design). The launcher keeps $10 back for the
-volume's storage, so pods can commit up to $240.
+The project's cap is $250 in total (success criterion 5 in the design). The launcher's own limit for pods is
+$240: it holds $10 back for the network volume's storage, which the design puts at about $5.40 a month (60 GB at
+$0.09/GB), so the volume can run for the better part of two months without the total passing $250. Spend that
+shows up in billing (pods and volume) always counts against the full $250.
 
-Before each launch it reads RunPod billing for pods and for network volumes since 2026-12-21, and refuses if
+Before each launch it checks that the two RunPod secrets the pod reads (`WANDB_API_KEY`, `HF_TOKEN`) exist, so
+a missing one fails before any money is committed. It also reads RunPod billing for pods and for network volumes since 2026-12-21, and refuses if
 either cannot be read. It then adds the maximum cost of every earlier launch that billing has not yet seen to
 the end. Billing is assumed to lag by 2 hours, a figure that has not been checked against a real account. A launch
 is therefore counted at its maximum until billing reaches the end of its allowed window or the moment the
 launcher saw the pod end. This can overstate spend and does not understate it.
+
+The launch is written down before the pod is requested. The launcher appends an `intent` line to
+`.launches.jsonl` (stage, maximum cost, stop time), then asks RunPod for the pod, then adds a `launch` line with
+the pod id that replaces the intent. If the request fails or times out, or the answer cannot be read, the
+launcher lists the pods again and deletes and records any pod named `packedlm-<stage>`. If RunPod refused the
+request outright (an HTTP 4xx answer) and no such pod exists, the intent is voided. In every other case the intent
+keeps counting at its maximum cost until the pod is matched to it (the next `status` or launch does this) or its
+stop time and the billing lag have passed. Only one launch can run at a time: it holds the folder
+`.launches.jsonl.lock` from the first check to the end, and a pod list is read again right after you confirm. If
+the launcher was killed and left the folder behind, remove it (`rmdir .launches.jsonl.lock`) once no launch is
+running.
+
+If `.launches.jsonl` is missing while billing shows spend, the launcher refuses, because it cannot tell what the
+spend belonged to. Restore the file; do not create an empty one to get past this.
 
 What remains of the $240, divided by the pod's hourly price and rounded down to whole minutes, is the number of
 hours the new pod may run, capped by the stage limit in the table. If less than a minute remains the launcher
@@ -77,9 +97,13 @@ Enforcement does not rely on the training process:
 
 - Each pod is created with `stopAt` set to the end of its allowed window. RunPod stops the pod then.
 - The pod's restart policy is `NEVER`, so the container is not restarted by RunPod.
-- `pod_entry.sh` also stops training five minutes before the window ends (SIGTERM, so a checkpoint is saved).
+- The pod receives the stop time as an absolute instant (`PACKEDLM_DEADLINE_EPOCH`, epoch seconds, the same
+  moment as `stopAt`). `pod_entry.sh` stops training 10 minutes before it (SIGTERM, so a checkpoint is saved),
+  which leaves time to write the checkpoint. Time spent starting the pod and installing counts against the window.
 - If RunPod reports a pod price above the planned price, the launcher deletes the pod at once.
-- Only one project pod may exist at a time.
+- Only one project pod may exist at a time. Before every GPU stage the pod checks that the installed torch is the
+  version in `uv.lock`, that `torch.cuda.is_available()` is true and that exactly one GPU is visible
+  (`python -m packedlm.envcheck`), and training runs with `--require-cuda`. A failure deletes the pod.
 
 ## Pod image
 
@@ -93,7 +117,7 @@ The tag list came from `https://hub.docker.com/v2/repositories/runpod/pytorch/ta
 on 2026-12-21 from the registry's `Docker-Content-Digest` header for that tag. RunPod publishes no torch 2.16 tag
 (the newest is torch 2.15.0). That does not matter, because the pod does not use the image's torch: it runs
 `uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`. The image supplies
-the operating system, git and the driver-side CUDA, and `cu1320` is the same CUDA generation as the locked
+the operating system and the driver-side CUDA (and, as the start command checks, must supply git and curl), and `cu1320` is the same CUDA generation as the locked
 libraries. GPU pods ask for hosts with CUDA 13.0 or newer. The launcher refuses any image reference that does not
 end in a full sha256 digest.
 
@@ -118,38 +142,64 @@ is saved in `.launches.jsonl`, and `pretrain` passes its throughput to training 
 
 - Inside a pod, `pod_entry.sh` restarts training from the latest checkpoint at most 3 times. After that, or after
   a failure in install or data preparation, it deletes the pod.
-- If the pod disappears for any reason, run the same command again (`launch.sh pretrain`). The pod uses the same
-  volume, resumes from the newest verified checkpoint and runs the same command. A stage whose pod has stopped
-  itself after finishing is recorded as finished, and rerunning it creates no pod.
-- A rerun is limited by the money left, so a resumed stage may get fewer hours than the first launch.
+- If the pod disappears for any reason, run the same command again (`scripts/launch.sh pretrain`). The pod uses
+  the same volume, resumes from the newest verified checkpoint and runs the same command. A rerun is limited by
+  the money left, so a resumed stage may get fewer hours than the first launch.
+- When a stage succeeds, `pod_entry.sh` writes `/workspace/stages/<stage>.done` on the volume and deletes its own
+  pod. A pod that is gone is recorded as `gone`, not `finished`, so the launcher can launch the stage again. That
+  is harmless: the pod sees the marker, says so and deletes itself within a minute or two.
+- If that delete fails, the script exits 0 and RunPod keeps a stopped (EXITED) pod. The launcher calls a stage
+  finished only for an EXITED pod whose `restarts.lastExitCode` is the integer 0. RunPod documents that field as
+  the exit code of the container's most recent exit
+  (`https://api.runpod.io/v2/openapi.json`, schema `PodRestarts`, read 2026-12-21). An EXITED pod with any other
+  value, or none, is recorded as `stopped` and the stage can be run again. The launcher deletes every EXITED pod it
+  sees on every run, and stops with an error if a delete fails, so it retries until the pod is gone.
 
 `status` shows spend and which stages are finished. `stop` is for ending a run on purpose: it saves a
 checkpoint, then terminates the pod; run the stage command again to continue. `delete-volume` is the only way
 the launcher removes data, and it asks for the volume name.
 
-A pod that stops itself is read as "finished". If RunPod stops a pod at its time limit instead, it looks the same
-until you check: `status` lists the stage as finished, but the W&B run will not be complete. Remove that stage's
-lines from `.launches.jsonl` and rerun the command; the pod notices an existing `DONE.json` and exits at once if
-the stage really did finish.
+One case is ambiguous: RunPod's `stopAt` stop can also leave an EXITED pod. `pod_entry.sh` stops training before
+that and exits 1, so a clean exit code 0 should mean a finished stage, but this has not been seen on a real pod. If
+`status` calls a stage finished that is not, change the word `finished` to `stopped` on that stage's `outcome`
+line in `.launches.jsonl` and rerun the command. Do not delete any `launch` or `intent` line: those lines are
+where a pod's cost comes from, and the cap depends on them.
 
 ## Where things are
 
 - `.launches.jsonl` (repository root, ignored by git): one JSON line per launch, outcome and smoke result. It holds
   pod ids, times and costs, and no credentials.
 - On the volume under `/workspace`: `repo/`, `data/`, `runs/{smoke,pretrain,sft}/` (checkpoints, `train.log.jsonl`,
-  `DONE.json`, exported `final/` weights), `logs/` (one pod log per launch) and `eval/`.
+  `DONE.json`, exported `final/` weights), `logs/` (one pod log per launch), `stages/<stage>.done` (success markers), `old-v1/` and `eval/`.
 
 ## Settings read from the environment
 
-`PACKEDLM_DATA_CENTER`, `PACKEDLM_REPO_URL`, `PACKEDLM_PYTHON`, `PACKEDLM_ENV_FILE` (a different `.env`) and
-`PACKEDLM_LAUNCHES_FILE`. `PACKEDLM_POLL_SECONDS` and `PACKEDLM_POLL_LIMIT` change how often and how many times
-`smoke` and `stop` poll. The tests use the last two.
+On your machine (`scripts/launch.sh`):
+
+| Variable | Meaning |
+|---|---|
+| `PACKEDLM_DATA_CENTER` | RunPod data center id; read only when `prepare` creates the volume |
+| `PACKEDLM_REPO_URL` | public https URL the pod clones (default: `origin`); credentials in the URL are refused |
+| `PACKEDLM_PYTHON` | the Python interpreter (default `.venv/bin/python`, else `python3`) |
+| `PACKEDLM_ENV_FILE` | a different `.env` file |
+| `PACKEDLM_LAUNCHES_FILE` | a different launch record (default `.launches.jsonl`); the lock folder sits beside it |
+| `PACKEDLM_POLL_SECONDS`, `PACKEDLM_POLL_LIMIT` | how often and how many times `smoke` and `stop` poll (defaults 60 and 100 for smoke, 15 and 40 for stop); the tests set them small |
+
+Set by the launcher on the pod (do not set these yourself): `PACKEDLM_STAGE`, `PACKEDLM_COMMIT`,
+`PACKEDLM_REPO_URL`, `PACKEDLM_DEADLINE_EPOCH`, `PACKEDLM_DOLLARS_PER_HOUR` (GPU stages) and
+`PACKEDLM_THROUGHPUT_BASELINE` (pretrain). `scripts/pod_entry.sh` also reads `PACKEDLM_WORKSPACE` (default
+`/workspace`), `PACKEDLM_POLL_SECONDS` (default 5) and `PACKEDLM_SMOKE_RESULT_WAIT_S` (default 1200, how long the
+smoke pod waits for the launcher to read its result).
 
 ## Evaluate stage outputs
 
 All under `/workspace/eval/` on the volume. The cross-check (ruling R28) scores the old checkpoint
-(`/workspace/old-v1`, downloaded from the Hugging Face repo `objones25/llm-from-scratch-479m-v1` on first use,
-latest revision) and the new base weights with `python -m packedlm.evaluate --old-protocol --batch-size 32
+(`/workspace/old-v1`, downloaded on first use from the Hugging Face repo `objones25/llm-from-scratch-479m-v1` at
+revision `1e2c0c569025b34ba7a386dd7aafd6f749644a23`, only `config.json`, `model.safetensors` and `tokenizer.json`;
+the file `.revision` records the revision, and on every run, including when the folder already exists, the pod
+checks that revision and that `model.safetensors` has sha256
+`b32be3dc6b47d2d294bd0d17b1440f7bbc5424f13b62fa360ee8b904ca4d296e`, which is the file's digest on the machine that
+made the upload; a mismatch deletes the pod) and the new base weights with `python -m packedlm.evaluate --old-protocol --batch-size 32
 --dtype fp32|bf16`. That mode computes only the old run's validation loss. It writes
 `old-protocol-old-fp32.json`, `old-protocol-old-bf16.json`, `old-protocol-new-fp32.json` and
 `old-protocol-new-bf16.json`, each recording the value, dtype, device, batch size and autocast setting. `bf16`
@@ -157,8 +207,10 @@ means autocast on CUDA and is refused on a CPU. `base.json` and `chat.json` are 
 
 ## Not finished
 
-- The old-weights repository name comes from the project plan. The `evaluate` stage has not downloaded from it yet,
-  and it takes the latest revision, not a pinned one.
+- The `evaluate` stage has not downloaded the old weights from Hugging Face yet; the revision and digest above
+  were checked against the local copy only.
+- Not done yet: hash-pinning the `pip install uv` step, timeouts on `git` and `hf` inside the pod, logging the
+  start command's output to the volume, and measuring the real billing lag (2 hours is an assumption).
 - Nothing here has run against RunPod. The request and answer formats come from RunPod's published OpenAPI
   document (`https://api.runpod.io/v2/openapi.json`, read 2026-12-21) and the tests use a fake `curl`.
 
@@ -171,4 +223,5 @@ scripts/check.sh --target 3.2 --platform macos scripts/launch.sh scripts/pod_ent
 ```
 
 `check.sh` is the checker in the bash-scripting skill. The bats suites run under the system bash 3.2 with fake
-`curl` and `uv` (`tests/fake_curl`, `tests/fake_uv`) and need no network or credentials.
+`curl`, `uv`, `sha256sum` and `pkill` (`tests/fake_curl`, `tests/fake_uv`, `tests/fake_sha256sum`,
+`tests/fake_pkill`) and need no network or credentials.

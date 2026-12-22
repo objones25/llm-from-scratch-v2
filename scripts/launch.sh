@@ -40,9 +40,10 @@ readonly POLL_LIMIT_DEFAULT=100
 # The pod runs this, with the commit and repository from its environment, so the command is the same on a rerun.
 # shellcheck disable=SC2016 # the pod's shell expands these variables, not this one
 readonly START_COMMAND='set -eu
-delete_self() { printf "url = \"https://api.runpod.io/v2/pods/%s\"\nrequest = \"DELETE\"\nheader = \"Authorization: Bearer %s\"\n" "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" | curl --silent --max-time 30 --config - >/dev/null || true; }
+delete_self() { printf "url = \"https://api.runpod.io/v2/pods/%s\"\nrequest = \"DELETE\"\nheader = \"Authorization: Bearer %s\"\n" "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" | curl --silent --fail --max-time 30 --config - >/dev/null || true; }
 ok=0
 trap '"'"'if [ "$ok" != 1 ]; then delete_self; fi'"'"' EXIT
+command -v git >/dev/null && command -v curl >/dev/null || { echo "the image needs git and curl" >&2; exit 1; }
 mkdir -p /workspace
 cd /workspace
 if [ ! -d repo/.git ]; then git clone --quiet "$PACKEDLM_REPO_URL" repo; fi
@@ -88,8 +89,10 @@ usage_error() {
 }
 
 tmpdir=''
+lock_dir=''
 cleanup() {
   if [[ -n $tmpdir ]]; then rm -rf -- "${tmpdir:?}" || true; fi
+  if [[ -n $lock_dir ]]; then rmdir -- "$lock_dir" 2>/dev/null || true; fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -171,7 +174,15 @@ now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 launches_file() { printf '%s' "${PACKEDLM_LAUNCHES_FILE:-$ROOT/.launches.jsonl}"; }
 
 append_record() {
-  printf '%s\n' "$1" >>"$(launches_file)"
+  printf '%s\n' "$1" >>"$(launches_file)" || die "could not write the launch record $(launches_file)"
+}
+
+# Only one launch at a time may go from "no pod is running" to "a pod exists". mkdir is atomic.
+acquire_launch_lock() {
+  local dir
+  dir="$(launches_file).lock"
+  mkdir -- "$dir" 2>/dev/null || die "another launch is in progress ($dir exists); if none is, remove that folder and rerun"
+  lock_dir=$dir
 }
 
 # Read everything the decisions depend on. Any failure refuses: spend must never be guessed.
@@ -186,19 +197,31 @@ fetch_state() {
     || die "billing could not be read; refusing because spend would be a guess"
 }
 
-# Record pods that have stopped. An EXITED pod stopped itself after finishing its stage, so it is recorded as
-# finished and deleted; a pod no longer listed is recorded as gone.
+# Bring the record in line with RunPod's list. A pod listed under a stage's name that no launch line has an id
+# for belongs to the oldest waiting intent of that stage. A pod that stopped is recorded as finished only if its
+# last exit code is 0, else as stopped; one that vanished is recorded as gone. Every stopped pod is deleted, on
+# every run, until the delete works: the record's cost for it stays either way.
 reconcile_launches() {
-  local pod_id outcome now
+  local line pod_id outcome now adopted ended stopped
   now=$(now_utc)
+  adopted=$(py adopt --launches "$(launches_file)" --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX") || die "could not match pods to launch requests"
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    append_record "$line"
+    log "recorded a pod that a launch request had created without the launcher seeing the answer"
+  done <<<"$adopted"
+  ended=$(py reconcile --launches "$(launches_file)" --pods "$tmpdir/pods.json") || die "could not reconcile the launch record"
   while read -r pod_id outcome; do
     [[ -n $pod_id ]] || continue
     append_record "$(py outcome-event --pod-id "$pod_id" --outcome "$outcome" --at "$now")"
-    if [[ $outcome == finished ]]; then
-      log "pod $pod_id finished its stage and stopped; recording it and deleting the stopped pod"
-      api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
-    fi
-  done < <(py reconcile --launches "$(launches_file)" --pods "$tmpdir/pods.json")
+    log "pod $pod_id ended: $outcome"
+  done <<<"$ended"
+  stopped=$(py exited-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX") || die "could not list stopped pods"
+  while read -r pod_id; do
+    [[ -n $pod_id ]] || continue
+    log "deleting stopped pod $pod_id"
+    api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+  done <<<"$stopped"
 }
 
 committed_usd() {
@@ -219,6 +242,18 @@ git_commit_to_run() {
     https://*) ;;
     *) die "the pod clones $repo_url anonymously; it must be a public https URL (set PACKEDLM_REPO_URL)" ;;
   esac
+  local authority=${repo_url#https://}
+  authority=${authority%%/*}
+  [[ $authority != *@* ]] || die "the repository URL has credentials in it; the pod's environment would carry them (set PACKEDLM_REPO_URL to a plain public URL)"
+}
+
+# The pod reads WANDB_API_KEY and HF_TOKEN from RunPod secrets; a missing one would fail only after the pod was
+# paid for, so look first (GET /v2/account/secrets lists names, never values).
+check_secrets_exist() {
+  local missing
+  api_ok GET v2/account/secrets "$tmpdir/secrets.json"
+  missing=$(py missing-secrets --secrets "$tmpdir/secrets.json" --names WANDB_API_KEY,HF_TOKEN | tr '\n' ' ') || die "could not read the RunPod secret list"
+  [[ -z $missing ]] || die "RunPod secrets missing: $missing; run '$SCRIPT_NAME secrets' first"
 }
 
 # ---- terminal confirmation ----
@@ -254,8 +289,10 @@ launch_stage() {
   find_python
   git_commit_to_run
   tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  if ((dry_run == 0)); then acquire_launch_lock; fi
   fetch_state
   if ((dry_run == 0)); then reconcile_launches; fi
+  check_secrets_exist
 
   if [[ $stage != smoke && $(py finished --launches "$(launches_file)" --stage "$stage") == yes ]]; then
     log "stage $stage already finished; nothing to launch"
@@ -281,13 +318,14 @@ launch_stage() {
     baseline=$(py smoke-baseline --launches "$(launches_file)") || die "no smoke result is recorded; run '$SCRIPT_NAME smoke' first"
   fi
 
-  local committed allowed hours cost seconds
+  local committed allowed hours cost
   committed=$(committed_usd) || die "spend could not be worked out"
   allowed=$(py allowed --cap "$(launch_cap_usd)" --committed "$committed" --price "$price" --limit-hours "$limit_hours") || die "no hours left under the cap (committed \$$committed of \$$CAP_USD)"
-  read -r hours cost seconds <<<"$allowed"
-  local deadline now
+  read -r hours cost _ <<<"$allowed"
+  local deadline deadline_epoch now
   now=$(now_utc)
   deadline=$(py add-hours --start "$now" --hours "$hours")
+  deadline_epoch=$(py to-epoch --at "$deadline")
 
   printf 'stage: %s (%s pod, $%s/hour)\n' "$stage" "$machine" "$price"
   printf 'commit: %s\nimage: %s\nvolume: %s (%s)\n' "$head_sha" "$IMAGE" "$VOLUME_NAME" "${volume_id:-to be created, ${VOLUME_GB} GB}"
@@ -309,23 +347,61 @@ launch_stage() {
 
   local env_args
   env_args=(--env "PACKEDLM_STAGE=$stage" --env "PACKEDLM_COMMIT=$head_sha" --env "PACKEDLM_REPO_URL=$repo_url"
-    --env "PACKEDLM_SECONDS_ALLOWED=$seconds" --env "WANDB_API_KEY={{ RUNPOD_SECRET_WANDB_API_KEY }}"
+    --env "PACKEDLM_DEADLINE_EPOCH=$deadline_epoch" --env "WANDB_API_KEY={{ RUNPOD_SECRET_WANDB_API_KEY }}"
     --env "HF_TOKEN={{ RUNPOD_SECRET_HF_TOKEN }}")
   if [[ $machine == gpu ]]; then env_args+=(--env "PACKEDLM_DOLLARS_PER_HOUR=$price"); fi
   if [[ -n $baseline ]]; then env_args+=(--env "PACKEDLM_THROUGHPUT_BASELINE=$baseline"); fi
   local body
   body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" "${env_args[@]}")
-  api_ok POST v2/pods "$tmpdir/created.json" "$body"
-  local pod_id pod_cost
-  pod_id=$(py json-field id <"$tmpdir/created.json")
-  pod_cost=$(py json-field cost <"$tmpdir/created.json")
-  append_record "$(py launch-event --pod-id "$pod_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
-  if awk -v got="$pod_cost" -v planned="$price" 'BEGIN { exit !(got > planned + 0.005) }'; then
+
+  # Look again just before creating: the confirmation can take minutes, and another pod must not slip in.
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
+  [[ -z $live ]] || die "a pod appeared while waiting for the confirmation ($live); nothing was created"
+
+  # Write the launch down first, at its maximum cost, so a pod that exists can never be missing from the record.
+  local intent_id code pod_id pod_cost
+  intent_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+  append_record "$(py intent-event --intent-id "$intent_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
+  code=$(api POST v2/pods "$tmpdir/created.json" "$body") || code=000
+  case $code in
+    2??) ;;
+    *) recover_create "$stage" "$intent_id" "$code" "RunPod answered ${code}" ;;
+  esac
+  pod_id=$(py json-field id <"$tmpdir/created.json") || recover_create "$stage" "$intent_id" "$code" "the answer has no pod id"
+  pod_cost=$(py json-field cost <"$tmpdir/created.json") || pod_cost=''
+  append_record "$(py launch-event --intent-id "$intent_id" --pod-id "$pod_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
+  if [[ ! $pod_cost =~ ^[0-9]+(\.[0-9]+)?$ ]] || awk -v got="$pod_cost" -v planned="$price" 'BEGIN { exit !(got > planned + 0.005) }'; then
     api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
-    die "RunPod prices pod $pod_id at \$$pod_cost/hour, above the planned \$$price; deleted it"
+    die "RunPod prices pod $pod_id at '$pod_cost' per hour, not a number at or below the planned \$$price; deleted it"
   fi
   log "created pod $pod_id (stops at $deadline at the latest)"
   if [[ $stage == smoke ]]; then smoke_wait "$pod_id" "$committed" "$cost"; fi
+}
+
+# After a create request that failed, or whose answer could not be read: look for the pod it may have made. Any
+# pod listed under this stage's name is recorded (it takes the intent) and deleted. If none exists and RunPod
+# refused the request outright (a 4xx answer), the intent is voided. In every other case the intent keeps counting
+# at its maximum cost, which falls away by itself once billing passes its stop time.
+recover_create() { # recover_create STAGE INTENT_ID HTTP_CODE REASON; always exits
+  local stage=$1 intent_id=$2 code=$3 reason=$4 now line pod_id found=0
+  log "the create request did not complete ($reason); looking for a pod it may have made"
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  now=$(now_utc)
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    found=1
+    append_record "$line"
+    pod_id=$(py json-field pod_id <<<"$line")
+    api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+    append_record "$(py outcome-event --pod-id "$pod_id" --outcome gone --at "$now")"
+    log "deleted pod $pod_id, which the failed request had created"
+  done < <(py adopt --launches "$(launches_file)" --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX")
+  if ((found == 0)) && [[ $code == 4?? ]]; then
+    append_record "$(py void-event --intent-id "$intent_id")"
+    die "$reason; no pod was created"
+  fi
+  die "$reason; the launch stays in the record at its maximum cost until it is matched to a pod or its stop time passes"
 }
 
 # The smoke pod keeps running after it writes its result, so this can read it, then deletes the pod.
@@ -412,7 +488,7 @@ cmd_stop() {
       continue
     fi
     log "asking pod $id to save a checkpoint"
-    api_ok POST "v2/pods/$id/exec" "$tmpdir/reply.json" '{"command": ["sh", "-c", "touch /workspace/stop.requested; pkill -TERM -f packedlm.train || true"], "timeoutSeconds": 20}'
+    api_ok POST "v2/pods/$id/exec" "$tmpdir/reply.json" '{"command": ["sh", "-c", "touch /workspace/stop.requested; pkill -TERM -f \"[p]ackedlm.train\" || true"], "timeoutSeconds": 20}'
     polls=0
     while ((polls < poll_limit)); do
       polls=$((polls + 1))

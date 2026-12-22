@@ -97,6 +97,7 @@ class RunOptions:
     old_batch_size: int = 32
     throughput_baseline: float | None = None  # tokens per second from the smoke run
     dollars_per_hour: float | None = None
+    require_cuda: bool = False  # a paid GPU run must not quietly fall back to the CPU
     tokenizer_path: Path = ARTIFACTS / "tokenizer.json"
     prompts_path: Path = ARTIFACTS / "progress_prompts.json"
 
@@ -278,6 +279,9 @@ class _Trainer:
     ) -> None:
         self.cfg, self.model_cfg, self.paths, self.options = cfg, model_cfg, paths, options
         self.stop_after_step = stop_after_step
+        require(
+            torch.cuda.is_available() or not options.require_cuda, "--require-cuda was given but CUDA is not available"
+        )
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
         self.store = TokenStore(paths.data, verify_hashes=True)
@@ -670,6 +674,7 @@ def _build_parser() -> argparse.ArgumentParser:
         stage.add_argument("--stop-after-step", type=int, default=None)
         stage.add_argument("--throughput-baseline", type=float, default=None)
         stage.add_argument("--dollars-per-hour", type=float, default=None)
+        stage.add_argument("--require-cuda", action="store_true", help="fail instead of training on the CPU")
     return parser
 
 
@@ -689,7 +694,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     args.checkpoints.mkdir(parents=True, exist_ok=True)
     configure(level="INFO", fmt="json", service="packedlm-train", log_file=str(args.checkpoints / "train.log.jsonl"))
-    options = RunOptions(throughput_baseline=args.throughput_baseline, dollars_per_hour=args.dollars_per_hour)
+    options = RunOptions(
+        throughput_baseline=args.throughput_baseline,
+        dollars_per_hour=args.dollars_per_hour,
+        require_cuda=args.require_cuda,
+    )
     paths = TrainPaths(data=args.data, checkpoints=args.checkpoints, validation=args.validation, init=args.init)
     try:
         train(

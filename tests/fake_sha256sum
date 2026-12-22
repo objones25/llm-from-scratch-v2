@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# A stand-in for sha256sum for tests/pod_entry.bats: every file hashes to $FAKE_SHA256, by default the digest the
+# launcher pins for the old model's weights, so the fake download passes the check unless a test says otherwise.
+# bash-target: 3.2
+set -euo pipefail
+printf '%s  %s\n' "${FAKE_SHA256:-b32be3dc6b47d2d294bd0d17b1440f7bbc5424f13b62fa360ee8b904ca4d296e}" "${1:?a file}"
