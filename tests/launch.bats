@@ -1,0 +1,382 @@
+#!/usr/bin/env bats
+# Tests for scripts/launch.sh against tests/fake_curl, a stand-in for the RunPod REST API.
+# Run under the oldest bash the launcher supports:  /bin/bash "$(command -v bats)" tests/launch.bats
+# No network, no real credentials: .env holds made-up values, and every call goes to the fake.
+
+bats_require_minimum_version 1.5.0
+
+setup() {
+  TESTS=$BATS_TEST_DIRNAME
+  PROJECT=$(cd "$TESTS/.." && pwd)
+  ROOT="$BATS_TEST_TMPDIR/repo with space"
+  FAKE_STATE="$BATS_TEST_TMPDIR/fake state"
+  REMOTE="$BATS_TEST_TMPDIR/remote.git"
+  mkdir -p "$ROOT/scripts" "$ROOT/src/packedlm" "$BATS_TEST_TMPDIR/bin" "$FAKE_STATE"
+  cp "$PROJECT/scripts/launch.sh" "$PROJECT/scripts/pod_entry.sh" "$ROOT/scripts/"
+  cp "$PROJECT/src/packedlm/budget.py" "$PROJECT/src/packedlm/__init__.py" "$ROOT/src/packedlm/"
+  printf '.env\n.launches.jsonl\n__pycache__/\n' >"$ROOT/.gitignore"
+  ln -s "$TESTS/fake_curl" "$BATS_TEST_TMPDIR/bin/curl"
+
+  printf 'RUNPOD_API_KEY=key-sentinel-1\nWANDB_API_KEY=wandb-sentinel-2\nHF_TOKEN=hf-sentinel-3\n' >"$ROOT/.env"
+  printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  printf '{"networkVolumes": [{"id": "vol-existing", "name": "packedlm-v2", "size": 60, "dataCenter": "US-9", "type": "STANDARD"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/volumes.json"
+  set_billing 0
+  printf '{"id": "pod-new", "name": "packedlm-x", "status": "PROVISIONING", "cost": 1.0}' >"$FAKE_STATE/created_pod.json"
+  printf '{"stdout": "", "stderr": "", "exitCode": 1, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+
+  git -C "$ROOT" init -q -b main
+  git -C "$ROOT" config user.email test@example.invalid
+  git -C "$ROOT" config user.name test
+  git -C "$ROOT" add -A
+  git -C "$ROOT" commit -q -m initial
+  git init -q --bare "$REMOTE"
+  git -C "$ROOT" remote add origin "$REMOTE"
+  git -C "$ROOT" push -q origin main
+
+  export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+  export FAKE_STATE
+  export PACKEDLM_PYTHON="$PROJECT/.venv/bin/python"
+  export PACKEDLM_REPO_URL=https://github.com/example/repo.git
+  export PACKEDLM_DATA_CENTER=US-1
+  export PACKEDLM_POLL_SECONDS=0 PACKEDLM_POLL_LIMIT=3
+  LAUNCH="$ROOT/scripts/launch.sh"
+  cd "$BATS_TEST_TMPDIR"
+}
+
+set_billing() {
+  local total=$1
+  printf '{"records": [], "metadata": {"query": {}, "recordCount": 0, "uniquePodCount": 0, "totals": {"totalAmount": %s, "gpuAmount": 0, "cpuAmount": 0, "diskAmount": 0}}}' "$total" >"$FAKE_STATE/billing_pods.json"
+  printf '{"records": [], "metadata": {"query": {}, "recordCount": 0, "uniqueNetworkVolumeCount": 0, "totals": {"totalAmount": 0, "standardAmount": 0, "highPerformanceAmount": 0}}}' >"$FAKE_STATE/billing_volumes.json"
+}
+
+record_smoke() {
+  printf '{"event": "smoke", "throughput_tokens_per_s": 30650.0}\n' >>"$ROOT/.launches.jsonl"
+}
+
+# Run the launcher with TEXT typed at a terminal (tests/run_in_pty.py supplies the pseudo-terminal).
+typed() {
+  local text=$1
+  shift
+  run "$PACKEDLM_PYTHON" "$TESTS/run_in_pty.py" "$text" /bin/bash "$LAUNCH" "$@"
+}
+
+calls() { cat "$FAKE_STATE/calls.log" 2>/dev/null || true; }
+
+# The body of the pod-create request, as a file name.
+pod_body_file() {
+  local n
+  n=$(grep -n '^POST /v2/pods$' "$FAKE_STATE/calls.log" | head -n 1 | cut -d: -f1)
+  printf '%s/body.%s' "$FAKE_STATE" "$n"
+}
+
+body_field() { # body_field PATH, reading the pod-create body
+  "$PACKEDLM_PYTHON" -c 'import json, sys
+node = json.load(open(sys.argv[1]))
+for part in sys.argv[2].split("."):
+    node = node[part]
+print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys=True))' "$(pod_body_file)" "$1"
+}
+
+@test "dry run creates nothing and prints the maximum cost" {
+  record_smoke
+  run -0 /bin/bash "$LAUNCH" --dry-run pretrain
+  [[ $output == *"maximum cost: \$208.05"* ]]
+  [[ $output == *"would create"* ]]
+  [[ $(calls) != *"POST"* ]]
+  [[ $(calls) != *"DELETE"* ]]
+}
+
+@test "every created pod has an auto-terminate time" {
+  record_smoke
+  local stage
+  for stage in prepare smoke pretrain sft evaluate; do
+    printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+    : >"$FAKE_STATE/calls.log"
+    printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+    typed "$stage" "$stage"
+    [ "$status" -eq 0 ] || { echo "stage $stage: $output"; false; }
+    [[ $(body_field stopAt) == 20* ]]
+    [[ $(body_field restarts.policy) == NEVER ]]
+  done
+}
+
+@test "refuses when billing cannot be read" {
+  record_smoke
+  printf '/v2/billing/pods' >"$FAKE_STATE/fail_path"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"billing"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "refuses without a terminal to confirm at" {
+  record_smoke
+  run /bin/bash "$LAUNCH" pretrain </dev/null
+  [ "$status" -ne 0 ]
+  [[ $output == *"terminal"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "refuses a second pod while one is running" {
+  record_smoke
+  printf '{"pods": [{"id": "pod-live", "name": "packedlm-sft", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"pod-live"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "finished stage creates no pod" {
+  {
+    printf '{"event": "launch", "pod_id": "p1", "stage": "pretrain", "started_at": "2026-12-22T12:00:00Z", "deadline_at": "2026-12-26T12:00:00Z", "max_cost_usd": 200.0}\n'
+    printf '{"event": "outcome", "pod_id": "p1", "outcome": "finished", "at": "2026-12-24T12:00:00Z"}\n'
+  } >"$ROOT/.launches.jsonl"
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [[ $output == *"already finished"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "an exited pod is recorded as finished and removed" {
+  printf '{"event": "launch", "pod_id": "p1", "stage": "sft", "started_at": "2026-12-22T12:00:00Z", "deadline_at": "2026-12-26T12:00:00Z", "max_cost_usd": 20.0}\n' >"$ROOT/.launches.jsonl"
+  printf '{"pods": [{"id": "p1", "name": "packedlm-sft", "status": "EXITED"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  typed sft sft
+  [ "$status" -eq 0 ]
+  [[ $output == *"already finished"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/p1"* ]]
+  grep -q '"outcome": "finished"' "$ROOT/.launches.jsonl"
+}
+
+@test "rerun after an interrupted stage uses the same volume and command" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  first_volume=$(body_field mounts)
+  first_command=$(body_field cmd)
+  first_commit=$(body_field env.PACKEDLM_COMMIT)
+  : >"$FAKE_STATE/calls.log"
+  printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [[ $(calls) == *"POST /v2/pods"* ]]
+  [[ $(body_field mounts) == "$first_volume" ]]
+  [[ $(body_field cmd) == "$first_command" ]]
+  [[ $(body_field env.PACKEDLM_COMMIT) == "$first_commit" ]]
+}
+
+@test "the second launch is limited by what the first may still cost" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" --dry-run pretrain
+  [[ $output == *"maximum cost: \$31.94"* ]]
+}
+
+@test "existing volume is reused, not recreated" {
+  typed prepare prepare
+  [ "$status" -eq 0 ]
+  [[ $(calls) != *"POST /v2/network-volumes"* ]]
+  [[ $(body_field mounts) == *'"volumeId": "vol-existing"'* ]]
+  [[ $(body_field dataCenterIds) == *"US-9"* ]]
+}
+
+@test "prepare creates the volume when it is missing, other stages refuse" {
+  printf '{"networkVolumes": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/volumes.json"
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"volume"* ]]
+  [[ $(calls) != *"POST /v2/network-volumes"* ]]
+  typed prepare prepare
+  [ "$status" -eq 0 ]
+  [[ $(calls) == *"POST /v2/network-volumes"* ]]
+  [[ $(body_field mounts) == *'"volumeId": "vol-new"'* ]]
+}
+
+@test "delete-volume needs the volume name typed back" {
+  typed wrong-name delete-volume
+  [ "$status" -ne 0 ]
+  [[ $(calls) != *"DELETE"* ]]
+  typed packedlm-v2 delete-volume
+  [ "$status" -eq 0 ]
+  [[ $(calls) == *"DELETE /v2/network-volumes/vol-existing"* ]]
+}
+
+@test "delete-volume refuses while a pod is running" {
+  printf '{"pods": [{"id": "pod-live", "name": "packedlm-sft", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  typed packedlm-v2 delete-volume
+  [ "$status" -ne 0 ]
+  [[ $(calls) != *"DELETE"* ]]
+}
+
+@test "works from a folder with a space in its path" {
+  record_smoke
+  cd "$ROOT/scripts"
+  run -0 /bin/bash ./launch.sh --dry-run pretrain
+  [[ $output == *"maximum cost"* ]]
+  [[ $ROOT == *" "* ]]
+}
+
+@test "a command substitution inside .env is treated as text, not run" {
+  printf 'RUNPOD_API_KEY=key-sentinel-1\nWANDB_API_KEY=$(touch "%s/pwned")\nHF_TOKEN=`touch "%s/pwned-too"`\n' "$BATS_TEST_TMPDIR" "$BATS_TEST_TMPDIR" >"$ROOT/.env"
+  run -0 /bin/bash "$LAUNCH" secrets
+  [ ! -e "$BATS_TEST_TMPDIR/pwned" ]
+  [ ! -e "$BATS_TEST_TMPDIR/pwned-too" ]
+  grep -q 'touch' "$FAKE_STATE"/body.*
+}
+
+@test "a missing credential is named in the error" {
+  printf 'RUNPOD_API_KEY=key-sentinel-1\nHF_TOKEN=hf-sentinel-3\n' >"$ROOT/.env"
+  run /bin/bash "$LAUNCH" secrets
+  [ "$status" -ne 0 ]
+  [[ $output == *"WANDB_API_KEY"* ]]
+  [[ $(calls) != *"POST /v2/account/secrets"* ]]
+}
+
+@test "a missing RunPod key is named in the error" {
+  printf 'HF_TOKEN=hf-sentinel-3\n' >"$ROOT/.env"
+  run /bin/bash "$LAUNCH" status
+  [ "$status" -ne 0 ]
+  [[ $output == *"RUNPOD_API_KEY"* ]]
+}
+
+@test "secrets stores both tokens as RunPod secrets and says when one exists" {
+  run -0 /bin/bash "$LAUNCH" secrets
+  [[ $(calls) == *"POST /v2/account/secrets"* ]]
+  [[ $(grep -c 'POST /v2/account/secrets' "$FAKE_STATE/calls.log") -eq 2 ]]
+  : >"$FAKE_STATE/secret_exists"
+  run -0 /bin/bash "$LAUNCH" secrets
+  [[ $output == *"already exists"* ]]
+}
+
+@test "no credential value appears in output, logs, arguments or .launches.jsonl" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  launch_output=$output
+  run -0 /bin/bash "$LAUNCH" secrets
+  secrets_output=$output
+  for sentinel in key-sentinel-1 wandb-sentinel-2 hf-sentinel-3; do
+    [[ $launch_output != *"$sentinel"* ]]
+    [[ $secrets_output != *"$sentinel"* ]]
+    ! grep -q "$sentinel" "$FAKE_STATE/argv.log"
+    ! grep -q "$sentinel" "$ROOT/.launches.jsonl"
+  done
+  ! grep -rq "sentinel" "$ROOT/scripts" "$ROOT/.launches.jsonl"
+}
+
+@test "pretrain refuses until a smoke result is recorded" {
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"smoke"* ]]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "pretrain passes the smoke throughput and the price to the pod" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [[ $(body_field env.PACKEDLM_THROUGHPUT_BASELINE) == 30650.0 ]]
+  [[ $(body_field env.PACKEDLM_DOLLARS_PER_HOUR) == 2.19 ]]
+  [[ $(body_field env.WANDB_API_KEY) == "{{ RUNPOD_SECRET_WANDB_API_KEY }}" ]]
+}
+
+@test "the pod is told the exact pushed commit" {
+  record_smoke
+  typed pretrain pretrain
+  [ "$status" -eq 0 ]
+  [[ $(body_field env.PACKEDLM_COMMIT) == "$(git -C "$ROOT" rev-parse HEAD)" ]]
+}
+
+@test "refuses a commit that is not on a remote branch" {
+  record_smoke
+  printf 'x\n' >"$ROOT/new.txt"
+  git -C "$ROOT" add new.txt
+  git -C "$ROOT" commit -q -m unpushed
+  run /bin/bash "$LAUNCH" --dry-run pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"pushed"* ]]
+}
+
+@test "refuses a tree with uncommitted changes" {
+  record_smoke
+  printf 'x\n' >>"$ROOT/scripts/launch.sh"
+  run /bin/bash "$LAUNCH" --dry-run pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"uncommitted"* ]]
+}
+
+@test "refuses when the cap leaves no hours" {
+  record_smoke
+  set_billing 240
+  run /bin/bash "$LAUNCH" --dry-run pretrain
+  [ "$status" -ne 0 ]
+  [[ $output == *"no hours left"* ]]
+}
+
+@test "a pod that costs more per hour than planned is deleted at once" {
+  record_smoke
+  printf '{"id": "pod-new", "name": "packedlm-pretrain", "status": "PROVISIONING", "cost": 3.5}' >"$FAKE_STATE/created_pod.json"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+}
+
+@test "a wrong confirmation creates nothing" {
+  record_smoke
+  typed nope pretrain
+  [ "$status" -ne 0 ]
+  [[ $(calls) != *"POST /v2/pods"* ]]
+}
+
+@test "smoke prints the projection, deletes the pod and succeeds within the limit" {
+  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+  typed smoke smoke
+  [ "$status" -eq 0 ]
+  [[ $output == *"smoke throughput: 30,650 tokens/s"* ]]
+  [[ $output == *"projected total project cost"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+  grep -q '"event": "smoke"' "$ROOT/.launches.jsonl"
+}
+
+@test "smoke exits non-zero when the project projects above 235 dollars" {
+  printf '{"stdout": "{\\"throughput_tokens_per_s\\": 20000.0, \\"resume_losses_match\\": true}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
+  typed smoke smoke
+  [ "$status" -ne 0 ]
+  [[ $output == *"OVER the limit"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+}
+
+@test "smoke that never produces a result deletes its pod and fails" {
+  typed smoke smoke
+  [ "$status" -ne 0 ]
+  [[ $output == *"no smoke result"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-new"* ]]
+}
+
+@test "stop asks the pod to save a checkpoint and terminates what is left" {
+  printf '{"pods": [{"id": "pod-live", "name": "packedlm-pretrain", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" stop
+  [[ $(calls) == *"POST /v2/pods/pod-live/exec"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-live"* ]]
+}
+
+@test "status prints spend against the cap without creating anything" {
+  record_smoke
+  set_billing 12.5
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"committed: \$12.50"* ]]
+  [[ $output == *"cap: \$250.00"* ]]
+  [[ $(calls) != *"POST"* ]]
+}
+
+@test "an unknown command is a usage error" {
+  run -2 --separate-stderr /bin/bash "$LAUNCH" fly
+  [[ $stderr == *"unknown command"* ]]
+}
+
+@test "help prints usage and exits 0" {
+  run -0 /bin/bash "$LAUNCH" --help
+  [[ $output == *"Usage:"* ]]
+}

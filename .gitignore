@@ -29,3 +29,6 @@ checkpoints/
 *.bin
 
 .DS_Store
+
+# Launcher record: pod ids and costs, local to this machine
+.launches.jsonl

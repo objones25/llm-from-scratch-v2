@@ -1,0 +1,14 @@
+view billing history for pods, one record per pod per time bucket, split into gpu, cpu and disk cost
+
+Usage:
+  runpodctl billing pods [flags]
+
+Flags:
+      --bucket-size string   bucket size (hour, day, week, month, year) (default "day")
+      --end-time string      end time (RFC3339 format)
+  -h, --help                 help for pods
+      --pod-id string        filter by pod id
+      --start-time string    start time (RFC3339 format)
+
+Global Flags:
+  -o, --output string   output format (json, yaml) (default "json")

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# A stand-in for curl that answers the few RunPod v2 calls launch.sh makes, from files in $FAKE_STATE.
+# It reads the request from the curl config on standard input (as launch.sh sends it), like the real curl.
+# bash-target: 3.2
+set -euo pipefail
+
+state=${FAKE_STATE:?FAKE_STATE must name the fake RunPod state folder}
+out=''
+want_code=0
+while (($# > 0)); do
+  case $1 in
+    -o | --output) out=$2; shift ;;
+    -w | --write-out) want_code=1; shift ;;
+    *) ;;
+  esac
+  shift
+done
+printf '%s\n' "$*" >>"$state/argv.log"
+
+config=$(cat)
+url=$(printf '%s\n' "$config" | sed -n 's/^url = "\(.*\)"$/\1/p')
+method=$(printf '%s\n' "$config" | sed -n 's/^request = "\(.*\)"$/\1/p')
+# undo curl's config escaping: \\ becomes a backslash, \" a quote
+data=$(printf '%s\n' "$config" | sed -n 's/^data = "\(.*\)"$/\1/p' | sed -e "s/\\\\\\\\/$(printf '\001')/g" -e 's/\\"/"/g' -e "s/$(printf '\001')/\\\\/g")
+path=${url#https://api.runpod.io}
+path=${path%%\?*}
+printf '%s %s\n' "$method" "$path" >>"$state/calls.log"
+if [[ -n $data ]]; then printf '%s\n' "$data" >"$state/body.$(wc -l <"$state/calls.log" | tr -d ' ')"; fi
+printf '%s\n' "$config" >"$state/last_config"
+
+code=200
+reply='{}'
+case "$method $path" in
+  "GET /v2/pods") reply=$(cat "$state/pods.json") ;;
+  "GET /v2/network-volumes") reply=$(cat "$state/volumes.json") ;;
+  "GET /v2/billing/pods") reply=$(cat "$state/billing_pods.json") ;;
+  "GET /v2/billing/network-volumes") reply=$(cat "$state/billing_volumes.json") ;;
+  "POST /v2/pods") code=201; reply=$(cat "$state/created_pod.json") ;;
+  "POST /v2/network-volumes") code=201; reply='{"id": "vol-new", "name": "packedlm-v2", "size": 60, "dataCenter": "US-1", "type": "STANDARD"}' ;;
+  "POST /v2/account/secrets")
+    if [[ -e $state/secret_exists ]]; then code=409; else code=201; fi
+    reply='{"id": "s1"}'
+    ;;
+  "POST /v2/pods/"*/exec) reply=$(cat "$state/exec.json") ;;
+  "POST /v2/pods/"*/action) ;;
+  "DELETE /v2/pods/"* | "DELETE /v2/network-volumes/"*) code=204; reply='' ;;
+  *) printf 'fake curl: no route for %s %s\n' "$method" "$path" >&2; exit 6 ;;
+esac
+if [[ -e $state/fail_path && $path == "$(cat "$state/fail_path")" ]]; then code=500; reply='{"error": "boom"}'; fi
+
+if [[ -n $out ]]; then printf '%s' "$reply" >"$out"; else printf '%s' "$reply"; fi
+if ((want_code)); then printf '%s' "$code"; fi
+exit 0

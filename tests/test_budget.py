@@ -1,0 +1,560 @@
+import io
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from packedlm import budget
+from packedlm.budget import (
+    BudgetError,
+    Launch,
+    NoHoursLeft,
+    allowed_hours,
+    committed_spend,
+)
+
+T0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+
+
+def _launch(started_h: float, hours: float = 10.0, max_cost: float = 20.0, ended_h: float | None = None) -> Launch:
+    started = T0 + timedelta(hours=started_h)
+    ended = None if ended_h is None else T0 + timedelta(hours=ended_h)
+    return Launch("pod-1", started, started + timedelta(hours=hours), max_cost, ended)
+
+
+# --- committed_spend ---------------------------------------------------------------------------------------------
+
+
+def test_recent_launch_missing_from_billing_counts_at_its_maximum_cost():
+    launch = _launch(started_h=-1.0, hours=10.0, max_cost=21.9)
+
+    assert committed_spend(5.0, [launch], billing_as_of=T0 - timedelta(hours=2)) == pytest.approx(26.9)
+
+
+def test_launch_already_in_billing_is_not_counted_twice():
+    launch = _launch(started_h=-20.0, hours=10.0, max_cost=21.9)
+
+    assert committed_spend(21.0, [launch], billing_as_of=T0) == pytest.approx(21.0)
+
+
+def test_a_launch_that_ended_early_stops_counting_once_billing_has_caught_up():
+    launch = _launch(started_h=-20.0, hours=90.0, max_cost=200.0, ended_h=-5.0)
+
+    assert committed_spend(30.0, [launch], billing_as_of=T0 - timedelta(hours=4)) == pytest.approx(30.0)
+
+
+def test_a_launch_that_ended_early_still_counts_until_billing_has_caught_up():
+    launch = _launch(started_h=-20.0, hours=90.0, max_cost=200.0, ended_h=-5.0)
+
+    assert committed_spend(30.0, [launch], billing_as_of=T0 - timedelta(hours=6)) == pytest.approx(230.0)
+
+
+def test_a_launch_that_ends_exactly_at_the_billing_time_is_covered():
+    launch = _launch(started_h=-10.0, hours=10.0, max_cost=50.0)
+
+    assert committed_spend(1.0, [launch], billing_as_of=launch.deadline_at) == pytest.approx(1.0)
+
+
+def test_several_unbilled_launches_add_up():
+    launches = [_launch(-1.0, max_cost=10.0), _launch(-0.5, max_cost=5.0)]
+
+    assert committed_spend(0.0, launches, billing_as_of=T0 - timedelta(hours=3)) == pytest.approx(15.0)
+
+
+@pytest.mark.parametrize("billed", [-0.01, float("nan"), float("inf")])
+def test_committed_spend_rejects_an_impossible_billed_amount(billed: float):
+    with pytest.raises(BudgetError, match="billed"):
+        committed_spend(billed, [], billing_as_of=T0)
+
+
+def test_committed_spend_rejects_a_billing_time_without_a_timezone():
+    with pytest.raises(BudgetError, match="timezone"):
+        committed_spend(0.0, [], billing_as_of=datetime(2026, 12, 22, 12, 0))  # noqa: DTZ001 (a naive time is the point)
+
+
+# --- allowed_hours -----------------------------------------------------------------------------------------------
+
+
+def test_allowed_hours_is_the_stage_limit_when_money_is_plentiful():
+    assert allowed_hours(250.0, 10.0, 2.0, stage_limit_hours=95.0) == pytest.approx(95.0)
+
+
+def test_allowed_hours_is_what_the_cap_leaves_when_that_is_less_than_the_limit():
+    assert allowed_hours(250.0, 100.0, 2.19, stage_limit_hours=95.0) == pytest.approx(68.5, abs=1 / 60)
+
+
+def test_allowed_hours_is_a_whole_number_of_minutes():
+    hours = allowed_hours(250.0, 100.0, 2.19, stage_limit_hours=95.0)
+
+    assert hours * 60 == pytest.approx(round(hours * 60))
+
+
+def test_allowed_hours_gives_up_the_last_minute_when_rounding_would_overspend():
+    hours = allowed_hours(240.91, 140.25, 0.30, stage_limit_hours=1000.0)
+
+    assert hours == pytest.approx(20131 / 60, abs=1e-9)
+    assert 140.25 + hours * 0.30 <= 240.91
+
+
+def test_allowed_hours_uses_exactly_all_the_money_when_it_divides_evenly():
+    assert allowed_hours(10.0, 0.0, 2.0, stage_limit_hours=100.0) == pytest.approx(5.0, abs=1e-12)
+
+
+def test_allowed_hours_is_not_cut_when_the_money_is_far_from_the_cap():
+    assert allowed_hours(250.0, 0.0, 0.05, stage_limit_hours=100.0) == pytest.approx(100.0, abs=1e-12)
+
+
+def test_exactly_one_minute_of_money_is_allowed():
+    assert allowed_hours(1.0, 0.0, 60.0, stage_limit_hours=10.0) == pytest.approx(1 / 60, abs=1e-12)
+
+
+def test_allowed_hours_rounds_down_to_the_minute():
+    assert allowed_hours(250.0, 100.0, 2.19, stage_limit_hours=95.0) == pytest.approx(4109 / 60, abs=1e-9)
+
+
+def test_a_stage_limit_under_a_minute_leaves_no_hours():
+    with pytest.raises(NoHoursLeft, match="no hours left"):
+        allowed_hours(250.0, 0.0, 2.0, stage_limit_hours=0.01)
+
+
+@given(
+    cap=st.floats(min_value=1.0, max_value=1000.0),
+    committed=st.floats(min_value=0.0, max_value=1000.0),
+    price=st.floats(min_value=0.05, max_value=20.0),
+    limit=st.floats(min_value=0.1, max_value=200.0),
+)
+def test_allowed_hours_never_exceeds_what_the_cap_leaves(cap: float, committed: float, price: float, limit: float):
+    try:
+        hours = allowed_hours(cap, committed, price, limit)
+    except NoHoursLeft:
+        return
+    assert hours > 0
+    assert hours <= limit
+    assert committed + hours * price <= cap
+
+
+def test_no_hours_left_raises():
+    with pytest.raises(NoHoursLeft, match="no hours left"):
+        allowed_hours(250.0, 250.0, 2.19, stage_limit_hours=10.0)
+
+
+def test_less_than_a_minute_of_money_counts_as_none_left():
+    with pytest.raises(NoHoursLeft, match="no hours left"):
+        allowed_hours(250.0, 249.99, 2.19, stage_limit_hours=10.0)
+
+
+@pytest.mark.parametrize(
+    ("cap", "committed", "price", "limit"),
+    [(0.0, 0.0, 2.0, 1.0), (10.0, -1.0, 2.0, 1.0), (10.0, 0.0, 0.0, 1.0), (10.0, 0.0, 2.0, 0.0)],
+)
+def test_allowed_hours_rejects_inputs_that_cannot_be_true(cap: float, committed: float, price: float, limit: float):
+    with pytest.raises(BudgetError, match="must be"):
+        allowed_hours(cap, committed, price, limit)
+
+
+# --- reading the RunPod answers -----------------------------------------------------------------------------------
+
+BILLING = json.dumps(
+    {
+        "records": [],
+        "metadata": {
+            "query": {"startTime": "2026-12-21T00:00:00Z", "endTime": "2026-12-23T00:00:00Z", "bucketSize": "day"},
+            "recordCount": 0,
+            "uniquePodCount": 0,
+            "totals": {"totalAmount": 12.34, "gpuAmount": 11.1, "cpuAmount": 0, "diskAmount": 1.24},
+        },
+    }
+)
+
+
+def test_billing_total_is_read_from_the_totals():
+    assert budget.billing_total(BILLING) == pytest.approx(12.34)
+
+
+@pytest.mark.parametrize("text", ["", "not json", "[]", '{"records": []}', '{"metadata": {"totals": {}}}'])
+def test_unreadable_billing_raises(text: str):
+    with pytest.raises(BudgetError, match="billing"):
+        budget.billing_total(text)
+
+
+def test_a_billing_total_that_is_not_a_number_raises():
+    text = json.dumps({"metadata": {"totals": {"totalAmount": "12"}}})
+
+    with pytest.raises(BudgetError, match="billing"):
+        budget.billing_total(text)
+
+
+def _pod(pod_id: str, name: str, status: str) -> dict[str, object]:
+    return {"id": pod_id, "name": name, "status": status}
+
+
+def test_live_pods_are_this_projects_pods_that_are_not_finished():
+    pods = {
+        "pods": [
+            _pod("a", "packedlm-pretrain", "RUNNING"),
+            _pod("b", "packedlm-prepare", "PROVISIONING"),
+            _pod("c", "packedlm-sft", "EXITED"),
+            _pod("d", "someone-elses", "RUNNING"),
+            _pod("e", "packedlm-smoke", "ERROR"),
+        ]
+    }
+
+    assert budget.live_pod_ids(json.dumps(pods), "packedlm-") == ["a", "b", "e"]
+
+
+def test_a_pod_list_with_more_pages_is_refused():
+    pods = {"pods": [], "pagination": {"hasNextPage": True, "nextCursor": "x"}}
+
+    with pytest.raises(BudgetError, match="more than one page"):
+        budget.live_pod_ids(json.dumps(pods), "packedlm-")
+
+
+def test_a_pod_list_without_pods_raises():
+    with pytest.raises(BudgetError, match="pod list"):
+        budget.live_pod_ids('{"data": []}', "packedlm-")
+
+
+def test_a_pod_without_a_status_raises_instead_of_counting_as_finished():
+    with pytest.raises(BudgetError, match="status"):
+        budget.live_pod_ids(json.dumps({"pods": [{"id": "a", "name": "packedlm-sft"}]}), "packedlm-")
+
+
+def test_find_volume_returns_the_id_and_data_center_of_the_named_volume():
+    volumes = {
+        "networkVolumes": [
+            {"id": "v1", "name": "other", "size": 10, "dataCenter": "EU-1", "type": "STANDARD"},
+            {"id": "v2", "name": "packedlm-v2", "size": 60, "dataCenter": "US-2", "type": "STANDARD"},
+        ]
+    }
+
+    assert budget.find_volume(json.dumps(volumes), "packedlm-v2") == ("v2", "US-2")
+
+
+def test_find_volume_returns_none_when_there_is_no_such_volume():
+    assert budget.find_volume(json.dumps({"networkVolumes": []}), "packedlm-v2") is None
+
+
+def test_two_volumes_with_the_same_name_are_refused():
+    volume = {"id": "v1", "name": "packedlm-v2", "size": 60, "dataCenter": "US-2", "type": "STANDARD"}
+    volumes = {"networkVolumes": [volume, {**volume, "id": "v2"}]}
+
+    with pytest.raises(BudgetError, match="more than one volume"):
+        budget.find_volume(json.dumps(volumes), "packedlm-v2")
+
+
+# --- the launch record --------------------------------------------------------------------------------------------
+
+
+def _event(**fields: object) -> str:
+    return json.dumps(fields)
+
+
+LAUNCH_EVENT = _event(
+    event="launch",
+    pod_id="p1",
+    stage="pretrain",
+    started_at="2026-12-22T12:00:00Z",
+    deadline_at="2026-12-26T12:00:00Z",
+    max_cost_usd=210.0,
+)
+
+
+def test_launches_are_read_from_the_record_lines():
+    launches = budget.read_launches([LAUNCH_EVENT])
+
+    assert launches == [Launch("p1", T0, T0 + timedelta(days=4), 210.0, None)]
+
+
+def test_an_outcome_line_sets_when_the_launch_ended():
+    outcome = _event(event="outcome", pod_id="p1", outcome="gone", at="2026-12-23T01:00:00Z")
+
+    launches = budget.read_launches([LAUNCH_EVENT, outcome])
+
+    assert launches[0].ended_at == datetime(2026, 12, 23, 1, 0, tzinfo=UTC)
+
+
+def test_blank_lines_and_other_events_are_ignored():
+    lines = ["", LAUNCH_EVENT, _event(event="smoke", throughput_tokens_per_s=30000.0)]
+
+    assert len(budget.read_launches(lines)) == 1
+
+
+def test_a_torn_record_line_raises_instead_of_being_skipped():
+    with pytest.raises(BudgetError, match="line 2"):
+        budget.read_launches([LAUNCH_EVENT, '{"event": "launch", "pod_'])
+
+
+def test_an_outcome_for_an_unknown_pod_raises():
+    outcome = _event(event="outcome", pod_id="zzz", outcome="gone", at="2026-12-23T01:00:00Z")
+
+    with pytest.raises(BudgetError, match="unknown pod"):
+        budget.read_launches([LAUNCH_EVENT, outcome])
+
+
+def test_finished_stages_are_the_ones_with_a_finished_outcome():
+    other = LAUNCH_EVENT.replace('"p1"', '"p2"').replace("pretrain", "sft")
+    lines = [
+        LAUNCH_EVENT,
+        other,
+        _event(event="outcome", pod_id="p1", outcome="finished", at="2026-12-23T01:00:00Z"),
+        _event(event="outcome", pod_id="p2", outcome="gone", at="2026-12-23T01:00:00Z"),
+    ]
+
+    assert budget.finished_stages(lines) == {"pretrain"}
+
+
+def test_reconcile_names_launches_whose_pod_is_gone_or_exited_and_ignores_live_ones():
+    lines = [
+        LAUNCH_EVENT,
+        LAUNCH_EVENT.replace('"p1"', '"p2"'),
+        LAUNCH_EVENT.replace('"p1"', '"p3"'),
+        LAUNCH_EVENT.replace('"p1"', '"p4"'),
+    ]
+    pods = {
+        "pods": [
+            _pod("p1", "packedlm-pretrain", "RUNNING"),
+            _pod("p2", "packedlm-pretrain", "EXITED"),
+            _pod("p4", "packedlm-pretrain", "TERMINATED"),
+        ]
+    }
+
+    assert budget.reconcile(lines, json.dumps(pods)) == [("p2", "finished"), ("p3", "gone"), ("p4", "gone")]
+
+
+def test_reconcile_skips_launches_that_already_have_an_outcome():
+    lines = [LAUNCH_EVENT, _event(event="outcome", pod_id="p1", outcome="gone", at="2026-12-23T01:00:00Z")]
+
+    assert budget.reconcile(lines, json.dumps({"pods": []})) == []
+
+
+# --- curl config ---------------------------------------------------------------------------------------------------
+
+
+def test_curl_config_puts_the_key_and_body_in_the_config_not_in_arguments():
+    text = budget.curl_config("POST", "https://api.runpod.io/v2/account/secrets", "KEY", '{"name": "a", "value": "b"}')
+
+    assert text.splitlines() == [
+        'url = "https://api.runpod.io/v2/account/secrets"',
+        'request = "POST"',
+        'header = "Authorization: Bearer KEY"',
+        'header = "Content-Type: application/json"',
+        'data = "{\\"name\\": \\"a\\", \\"value\\": \\"b\\"}"',
+    ]
+
+
+def test_curl_config_without_a_body_has_no_data_line():
+    text = budget.curl_config("GET", "https://api.runpod.io/v2/pods", "KEY", None)
+
+    assert "data" not in text
+
+
+def test_curl_config_escapes_backslashes_quotes_and_newlines_in_the_body():
+    text = budget.curl_config("POST", "https://api.runpod.io/v2/a", "K", 'a\\b"c\nd')
+
+    assert text.splitlines()[-1] == 'data = "a\\\\b\\"c\\nd"'
+
+
+@pytest.mark.parametrize("key", ["", "a b", 'a"b', "a\nb"])
+def test_curl_config_rejects_a_key_that_could_break_the_header(key: str):
+    with pytest.raises(BudgetError, match="key"):
+        budget.curl_config("GET", "https://api.runpod.io/v2/a", key, None)
+
+
+@pytest.mark.parametrize("url", ["http://api.runpod.io/v2/pods", "https://example.com/v2/pods", "file:///etc/passwd"])
+def test_curl_config_only_talks_to_the_runpod_api_over_https(url: str):
+    with pytest.raises(BudgetError, match="url"):
+        budget.curl_config("GET", url, "KEY", None)
+
+
+def test_curl_config_rejects_other_methods():
+    with pytest.raises(BudgetError, match="method"):
+        budget.curl_config("TRACE", "https://api.runpod.io/v2/pods", "KEY", None)
+
+
+# --- smoke ---------------------------------------------------------------------------------------------------------
+
+
+def _step(step: int, loss: float, tokens_per_s: float = 30000.0) -> str:
+    return json.dumps({"message": "step", "step": step, "loss": loss, "tokens_per_s": tokens_per_s})
+
+
+def test_losses_are_read_for_the_steps_asked_for():
+    lines = [_step(s, s / 10) for s in range(1, 11)] + [json.dumps({"message": "other"}), '{"message": "step", "st']
+
+    assert budget.step_losses(lines, first=3, last=5) == pytest.approx({3: 0.3, 4: 0.4, 5: 0.5})
+
+
+def test_a_torn_line_that_is_not_the_last_raises():
+    lines = [_step(1, 1.0), '{"message": "step", "st', _step(2, 1.0)]
+
+    with pytest.raises(BudgetError, match="log line 2"):
+        budget.step_losses(lines, first=1, last=2)
+
+
+def test_missing_steps_raise():
+    lines = [_step(s, 1.0) for s in (1, 2, 4)]
+
+    with pytest.raises(BudgetError, match="step 3"):
+        budget.step_losses(lines, first=1, last=4)
+
+
+def test_the_same_step_logged_twice_with_different_losses_raises():
+    with pytest.raises(BudgetError, match="twice"):
+        budget.step_losses([_step(1, 1.0), _step(1, 2.0)], first=1, last=1)
+
+
+def test_a_resume_that_reproduces_the_losses_passes():
+    first = [_step(s, 3.0 - s / 100) for s in range(95, 121)]
+    second = [_step(s, 3.0 - s / 100) for s in range(101, 121)]
+
+    assert budget.check_resume(first, second, first=101, last=120) is None
+
+
+def test_a_resume_that_differs_in_one_loss_raises_and_names_the_step():
+    first = [_step(s, 3.0 - s / 100) for s in range(95, 121)]
+    second = [_step(s, 3.0 - s / 100 + (1e-6 if s == 110 else 0.0)) for s in range(101, 121)]
+
+    with pytest.raises(BudgetError, match="step 110"):
+        budget.check_resume(first, second, first=101, last=120)
+
+
+def test_throughput_is_the_median_over_the_steps_asked_for():
+    lines = [_step(s, 1.0, tokens_per_s=1000.0 * s) for s in range(1, 11)]
+
+    assert budget.median_throughput(lines, first=2, last=6) == pytest.approx(4000.0)
+
+
+def test_throughput_with_no_steps_raises():
+    with pytest.raises(BudgetError, match="throughput"):
+        budget.median_throughput([_step(1, 1.0)], first=5, last=9)
+
+
+def test_projection_at_the_old_runs_speed_matches_the_design_estimate():
+    pretrain_h, sft_h, total = budget.project_cost(
+        budget.OLD_RUN_TOKENS_PER_S, committed_usd=0.0, price_usd_per_hour=2.19
+    )
+
+    assert pretrain_h == pytest.approx(87.9, abs=0.1)
+    assert sft_h == pytest.approx(9.3, abs=0.01)
+    assert total == pytest.approx(213.0, abs=0.5)
+
+
+def test_projection_adds_what_is_already_committed():
+    _, _, base = budget.project_cost(30000.0, committed_usd=0.0, price_usd_per_hour=2.0)
+    _, _, more = budget.project_cost(30000.0, committed_usd=7.0, price_usd_per_hour=2.0)
+
+    assert more == pytest.approx(base + 7.0)
+
+
+def test_a_slower_machine_costs_more():
+    _, _, fast = budget.project_cost(40000.0, 0.0, 2.0)
+    _, _, slow = budget.project_cost(20000.0, 0.0, 2.0)
+
+    assert slow == pytest.approx(2 * fast)
+
+
+def test_projection_rejects_zero_throughput():
+    with pytest.raises(BudgetError, match="throughput"):
+        budget.project_cost(0.0, 0.0, 2.0)
+
+
+# --- the pod request ------------------------------------------------------------------------------------------------
+
+IMAGE = "runpod/pytorch:3.1.0-cu1320-torch2150-ubuntu2404@sha256:" + "a" * 64
+
+
+def _body(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "name": "packedlm-pretrain",
+        "image": IMAGE,
+        "machine": "gpu",
+        "volume_id": "vol1",
+        "data_center": "US-1",
+        "stop_at": "2026-12-26T12:00:00Z",
+        "env": {"PACKEDLM_STAGE": "pretrain", "HF_TOKEN": "{{ RUNPOD_SECRET_HF_TOKEN }}"},
+        "start_command": "bash scripts/pod_entry.sh",
+    }
+    fields.update(overrides)
+    return json.loads(budget.pod_body(**fields))
+
+
+def test_a_pod_request_always_carries_a_stop_time_and_never_restarts():
+    body = _body()
+
+    assert body["stopAt"] == "2026-12-26T12:00:00Z"
+    assert body["restarts"] == {"policy": "NEVER"}
+
+
+def test_a_gpu_pod_asks_for_an_a100_on_a_new_enough_driver_and_the_volume_at_workspace():
+    body = _body()
+
+    assert body["gpu"] == {"id": "NVIDIA A100-SXM4-80GB", "count": 1, "minCudaVersion": "13.0"}
+    assert "cpu" not in body
+    assert body["mounts"] == {"network": [{"volumeId": "vol1", "path": "/workspace"}]}
+    assert body["dataCenterIds"] == ["US-1"]
+    assert body["cloud"] == "SECURE"
+
+
+def test_a_cpu_pod_asks_for_a_cpu_flavor_and_no_gpu():
+    body = _body(machine="cpu")
+
+    assert body["cpu"] == {"id": "cpu5c", "vcpuCount": 16}
+    assert "gpu" not in body
+
+
+def test_the_start_command_runs_under_bash_and_secrets_stay_references():
+    body = _body()
+
+    assert body["entrypoint"] == ["/bin/bash", "-c"]
+    assert body["cmd"] == ["bash scripts/pod_entry.sh"]
+    assert body["env"]["HF_TOKEN"] == "{{ RUNPOD_SECRET_HF_TOKEN }}"  # noqa: S105 (a reference, not a secret)
+
+
+@pytest.mark.parametrize("image", ["runpod/pytorch:3.1.0", "runpod/pytorch@sha256:abc", ""])
+def test_an_image_without_a_full_digest_is_refused(image: str):
+    with pytest.raises(BudgetError, match="digest"):
+        _body(image=image)
+
+
+@pytest.mark.parametrize("stop_at", ["", "tomorrow", "2026-12-26T12:00:00"])
+def test_a_stop_time_without_a_timezone_or_that_is_not_a_time_is_refused(stop_at: str):
+    with pytest.raises(BudgetError, match="stop_at"):
+        _body(stop_at=stop_at)
+
+
+def test_an_unknown_machine_is_refused():
+    with pytest.raises(BudgetError, match="machine"):
+        _body(machine="tpu")
+
+
+def test_the_secret_body_carries_the_name_and_the_value_from_standard_input(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO('va"lue\n'))
+
+    assert budget.main(["secret-body", "--name", "HF_TOKEN"]) == 0
+
+    assert json.loads(capsys.readouterr().out) == {"name": "HF_TOKEN", "value": 'va"lue'}
+
+
+def test_an_empty_secret_value_is_refused(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    monkeypatch.setattr("sys.stdin", io.StringIO("\n"))
+
+    assert budget.main(["secret-body", "--name", "HF_TOKEN"]) == 2
+    assert "empty" in capsys.readouterr().err
+
+
+def test_runpodctl_pod_create_has_no_flag_for_a_stop_time():
+    # Why launch.sh calls the REST API (which has stopAt) instead of `runpodctl pod create`. Fixture: real `--help`
+    # output of runpodctl 3.2.0, saved on 2026-12-21.
+    help_text = (Path(__file__).parent / "fixtures" / "runpodctl" / "help-pod-create.txt").read_text()
+
+    flags = re.findall(r"^\s+(?:-\w, )?--([a-z-]+)", help_text, flags=re.MULTILINE)
+
+    assert "ssh" in flags
+    assert [f for f in flags if any(w in f for w in ("stop", "terminate", "expire", "ttl")) or f == "timeout"] == []

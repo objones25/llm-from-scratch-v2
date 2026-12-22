@@ -1,0 +1,10 @@
+list all network volumes in your account
+
+Usage:
+  runpodctl network-volume list [flags]
+
+Flags:
+  -h, --help   help for list
+
+Global Flags:
+  -o, --output string   output format (json, yaml) (default "json")

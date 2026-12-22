@@ -1,0 +1,16 @@
+view billing history for network volumes, one record per volume per time bucket, split into standard and high-performance storage cost
+
+Usage:
+  runpodctl billing network-volume [flags]
+
+Aliases:
+  network-volume, nv
+
+Flags:
+      --bucket-size string   bucket size (hour, day, week, month, year) (default "day")
+      --end-time string      end time (RFC3339 format)
+  -h, --help                 help for network-volume
+      --start-time string    start time (RFC3339 format)
+
+Global Flags:
+  -o, --output string   output format (json, yaml) (default "json")

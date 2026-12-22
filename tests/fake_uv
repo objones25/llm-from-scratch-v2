@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# A stand-in for uv for tests/pod_entry.bats. `uv run python -m packedlm.train` is a fake trainer that logs
+# "step" records, saves a checkpoint number every 100 steps, and can hang, fail or diverge on request.
+# bash-target: 3.2
+set -euo pipefail
+
+state=${FAKE_STATE:?FAKE_STATE must name the fake state folder}
+printf '%s\n' "$*" >>"$state/uv_calls.log"
+
+case ${1-} in
+  sync) exit 0 ;;
+  run) shift ;;
+  *) exit 64 ;;
+esac
+[[ ${1-} == python && ${2-} == -m ]] || exit 64
+module=$3
+shift 3
+case $module in
+  packedlm.budget) PYTHONPATH="$FAKE_SRC" exec "$PACKEDLM_PYTHON" -m packedlm.budget "$@" ;;
+  packedlm.train) ;;
+  *) printf 'fake uv: no fake for %s\n' "$module" >&2; exit 64 ;;
+esac
+
+printf '%s\n' "$*" >>"$state/train_calls.log"
+dir=''
+last=${FAKE_FINISH_AT:-5}
+finish=1
+while (($# > 0)); do
+  case $1 in
+    --checkpoints) dir=$2; shift ;;
+    --stop-after-step) last=$2; finish=0; shift ;;
+    *) ;;
+  esac
+  shift
+done
+mkdir -p "$dir"
+if [[ -n ${FAKE_TRAIN_FAIL-} ]]; then exit 1; fi
+if [[ -n ${FAKE_REQUEST_STOP-} ]]; then : >"${PACKEDLM_WORKSPACE:?}/stop.requested"; exit 0; fi
+
+step=0
+if [[ -e $dir/checkpoint ]]; then step=$(cat "$dir/checkpoint"); fi
+resumed=0
+if [[ -e $state/hung ]]; then resumed=1; fi
+while ((step < last)); do
+  step=$((step + 1))
+  suffix=''
+  if [[ -n ${FAKE_DIVERGE-} && $resumed == 1 ]]; then suffix=1; fi
+  printf '{"message": "step", "step": %d, "loss": 2.%03d%s, "tokens_per_s": 30000.0}\n' "$step" $((step % 1000)) "$suffix" >>"$dir/train.log.jsonl"
+  if ((step % 100 == 0)); then printf '%s' "$step" >"$dir/checkpoint"; fi
+  if [[ ${FAKE_HANG_AT-} == "$step" && ! -e $state/hung ]]; then
+    : >"$state/hung"
+    for _ in $(seq 1 600); do sleep 1; done # short sleeps, so a killed fake leaves no long-lived child
+  fi
+done
+if ((finish)); then printf '{"step": %d}' "$step" >"$dir/DONE.json"; fi
+exit 0

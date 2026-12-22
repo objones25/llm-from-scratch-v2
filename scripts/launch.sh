@@ -1,0 +1,480 @@
+#!/usr/bin/env bash
+#
+# launch.sh: create RunPod pods for the packed-pretraining project without going over the spending cap.
+#
+# Usage: see usage() below, or run with --help.
+# Requires: bash 3.2+ (stock macOS), git, curl, Python 3.11+ (the project's .venv), and the .env variable names
+# RUNPOD_API_KEY, WANDB_API_KEY and HF_TOKEN. It talks to the RunPod REST API v2 with curl, because
+# `runpodctl pod create` 3.2.0 has no flag that sets a stop time.
+# bash-target: 3.2
+
+# shellcheck disable=SC2310,SC2312 # every command whose failure matters is checked explicitly (|| die / || fail), so set -e is a backstop here, not the plan
+set -Eeuo pipefail
+shopt -s inherit_errexit 2>/dev/null || true # bash 4.4+: $(...) inherits set -e
+
+readonly SCRIPT_NAME=${0##*/}
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+readonly SCRIPT_DIR ROOT
+
+# ---- settings (the numbers come from docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-design.md) ----
+
+readonly CAP_USD=250                 # total RunPod spend for the project
+readonly STORAGE_RESERVE_USD=10      # kept back from launches for the volume's monthly cost
+readonly SMOKE_LIMIT_USD=235         # smoke fails when the projected project total is above this
+readonly BILLING_LAG_HOURS=2         # assumed delay before a pod's cost shows in billing (unverified)
+readonly BILLING_SINCE=2026-12-21T00:00:00Z
+readonly API=https://api.runpod.io
+readonly VOLUME_NAME=packedlm-v2
+readonly VOLUME_GB=60
+readonly POD_PREFIX=packedlm-
+# runpod/pytorch 3.1.0, CUDA 13.2, the newest non-release-candidate tag with CUDA 13 (no torch 2.16 tag exists;
+# the pod installs torch from uv.lock, so the image only has to provide the driver-side CUDA). Digest read from
+# the registry on 2026-12-21; see docs/launching.md.
+readonly IMAGE='runpod/pytorch:3.1.0-cu1320-torch2150-ubuntu2404@sha256:1ae408e4733ef1f769f370109d8e61dc51e1d0ea5b0f60adb6ad6d3f713b3424'
+readonly A100_PRICE_USD=2.19         # Secure Cloud A100 SXM, 2026-12-21
+readonly CPU_PRICE_USD=1.50          # an upper bound for the CPU pod; a pod that reports more is deleted at once
+readonly POLL_SECONDS_DEFAULT=60
+readonly POLL_LIMIT_DEFAULT=100
+
+# The pod runs this, with the commit and repository from its environment, so the command is the same on a rerun.
+# shellcheck disable=SC2016 # the pod's shell expands these variables, not this one
+readonly START_COMMAND='set -eu
+delete_self() { printf "url = \"https://api.runpod.io/v2/pods/%s\"\nrequest = \"DELETE\"\nheader = \"Authorization: Bearer %s\"\n" "$RUNPOD_POD_ID" "$RUNPOD_API_KEY" | curl --silent --max-time 30 --config - >/dev/null || true; }
+ok=0
+trap '"'"'if [ "$ok" != 1 ]; then delete_self; fi'"'"' EXIT
+mkdir -p /workspace
+cd /workspace
+if [ ! -d repo/.git ]; then git clone --quiet "$PACKEDLM_REPO_URL" repo; fi
+cd repo
+git fetch --quiet origin
+git checkout --quiet --force --detach "$PACKEDLM_COMMIT"
+bash scripts/pod_entry.sh
+ok=1'
+
+# ---- logging ----
+
+log() { printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2; }
+die() {
+  log "error: $*"
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [--dry-run] COMMAND
+
+Commands:
+  secrets        store WANDB_API_KEY and HF_TOKEN from .env as RunPod secrets
+  prepare        CPU pod: create the volume if missing, build the data shards
+  smoke          A100 pod: 200 steps, kill at step 120, resume; prints throughput and projected cost
+  pretrain       A100 pod: start or resume pretraining (the same command both times)
+  sft            A100 pod: start or resume SFT from the pretrained weights
+  evaluate       A100 pod: score the new models
+  status         spend against the cap, running pods, finished stages
+  stop           ask the running pod for a checkpoint, then terminate it
+  delete-volume  delete the network volume (you must type its name)
+
+Paid commands print their maximum cost and need you to type the command name at a terminal.
+--dry-run prints what would be created and the maximum cost, and changes nothing.
+Exit status: 0 success, 1 refused or failed, 2 usage error.
+EOF
+}
+
+usage_error() {
+  printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
+  printf "Try '%s --help'.\n" "$SCRIPT_NAME" >&2
+  exit 2
+}
+
+tmpdir=''
+cleanup() {
+  if [[ -n $tmpdir ]]; then rm -rf -- "${tmpdir:?}" || true; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dry_run=0
+
+# ---- credentials: parsed as NAME=value lines, never sourced ----
+
+load_env() {
+  local file=${PACKEDLM_ENV_FILE:-$ROOT/.env} line name value
+  [[ -r $file ]] || die "cannot read $file; create it from .env.example"
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    case $line in
+      RUNPOD_API_KEY=* | WANDB_API_KEY=* | HF_TOKEN=*)
+        name=${line%%=*}
+        value=${line#*=}
+        case $value in
+          \"*\") value=${value#\"} value=${value%\"} ;;
+          \'*\') value=${value#\'} value=${value%\'} ;;
+        esac
+        printf -v "ENVV_$name" '%s' "$value"
+        ;;
+    esac
+  done <"$file"
+}
+
+# need_env NAME...: fail naming every variable that is missing or empty
+need_env() {
+  local name ref missing=''
+  for name in "$@"; do
+    ref="ENVV_$name"
+    if [[ -z ${!ref-} ]]; then missing="$missing $name"; fi
+  done
+  [[ -z $missing ]] || die "missing from .env:$missing"
+}
+
+# ---- Python helpers and the RunPod API ----
+
+PYTHON=''
+find_python() {
+  if [[ -n ${PACKEDLM_PYTHON:-} ]]; then
+    PYTHON=$PACKEDLM_PYTHON
+  elif [[ -x $ROOT/.venv/bin/python ]]; then
+    PYTHON=$ROOT/.venv/bin/python
+  else
+    PYTHON=python3
+  fi
+  "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || die "$PYTHON is missing or older than Python 3.11; run uv sync"
+}
+
+py() { PYTHONPATH="$ROOT/src" "$PYTHON" -m packedlm.budget "$@"; }
+
+# api METHOD PATH OUT [BODY]: prints the HTTP status, writes the answer to OUT.
+# The key and body go to curl on standard input, so neither is in the process list.
+api() {
+  local method=$1 path=$2 out=$3 body=${4-}
+  {
+    printf '%s\n' "$ENVV_RUNPOD_API_KEY"
+    if [[ -n $body ]]; then printf '%s' "$body"; fi
+  } | py curl-config "$method" "$API/$path" | curl --config - --silent --show-error --max-time 60 --output "$out" --write-out '%{http_code}'
+}
+
+# api_ok METHOD PATH OUT [BODY]: like api, but dies unless the answer is 2xx.
+api_ok() {
+  local code
+  code=$(api "$@") || die "could not reach RunPod for $1 $2"
+  case $code in
+    2??) ;;
+    *) die "RunPod answered $code for $1 $2: $(head -c 300 "$3" 2>/dev/null || true)" ;;
+  esac
+}
+
+now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# ---- the launch record ----
+
+launches_file() { printf '%s' "${PACKEDLM_LAUNCHES_FILE:-$ROOT/.launches.jsonl}"; }
+
+append_record() {
+  printf '%s\n' "$1" >>"$(launches_file)"
+}
+
+# Read everything the decisions depend on. Any failure refuses: spend must never be guessed.
+fetch_state() {
+  local now
+  now=$(now_utc)
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  api_ok GET v2/network-volumes "$tmpdir/volumes.json"
+  api_ok GET "v2/billing/pods?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_pods.json" ||
+    die "billing could not be read; refusing because spend would be a guess"
+  api_ok GET "v2/billing/network-volumes?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_volumes.json" ||
+    die "billing could not be read; refusing because spend would be a guess"
+}
+
+# Record pods that have stopped. An EXITED pod stopped itself after finishing its stage, so it is recorded as
+# finished and deleted; a pod no longer listed is recorded as gone.
+reconcile_launches() {
+  local pod_id outcome now
+  now=$(now_utc)
+  while read -r pod_id outcome; do
+    [[ -n $pod_id ]] || continue
+    append_record "$(py outcome-event --pod-id "$pod_id" --outcome "$outcome" --at "$now")"
+    if [[ $outcome == finished ]]; then
+      log "pod $pod_id finished its stage and stopped; recording it and deleting the stopped pod"
+      api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+    fi
+  done < <(py reconcile --launches "$(launches_file)" --pods "$tmpdir/pods.json")
+}
+
+committed_usd() {
+  py committed --launches "$(launches_file)" --pod-billing "$tmpdir/billing_pods.json" --volume-billing "$tmpdir/billing_volumes.json" --now "$(now_utc)" --lag-hours "$BILLING_LAG_HOURS"
+}
+
+launch_cap_usd() { awk -v c="$CAP_USD" -v r="$STORAGE_RESERVE_USD" 'BEGIN { print c - r }'; }
+
+# ---- git: the pod runs an exact, already pushed commit ----
+
+git_commit_to_run() {
+  git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1 || die "$ROOT is not a git checkout"
+  [[ -z $(git -C "$ROOT" status --porcelain) ]] || die "there are uncommitted changes; commit them first"
+  head_sha=$(git -C "$ROOT" rev-parse HEAD)
+  [[ -n $(git -C "$ROOT" branch -r --contains "$head_sha") ]] || die "commit $head_sha has not been pushed (no remote branch contains it); push it first"
+  repo_url=${PACKEDLM_REPO_URL:-$(git -C "$ROOT" remote get-url origin)}
+  case $repo_url in
+    https://*) ;;
+    *) die "the pod clones $repo_url anonymously; it must be a public https URL (set PACKEDLM_REPO_URL)" ;;
+  esac
+}
+
+# ---- terminal confirmation ----
+
+# confirm WORD: the person must type WORD at a terminal
+confirm() {
+  local word=$1 answer
+  [[ -t 0 && -t 1 ]] || die "this needs a terminal to type the confirmation at; run it yourself in a terminal"
+  printf "Type '%s' to continue: " "$word"
+  IFS= read -r answer || die "no confirmation typed"
+  [[ $answer == "$word" ]] || die "confirmation did not match; nothing was created"
+}
+
+# ---- stages ----
+
+stage_setup() {
+  case $1 in
+    prepare) machine=cpu price=$CPU_PRICE_USD limit_hours=8 ;;
+    smoke) machine=gpu price=$A100_PRICE_USD limit_hours=1.5 ;;
+    pretrain) machine=gpu price=$A100_PRICE_USD limit_hours=95 ;;
+    sft) machine=gpu price=$A100_PRICE_USD limit_hours=12 ;;
+    evaluate) machine=gpu price=$A100_PRICE_USD limit_hours=2 ;;
+    *) usage_error "unknown stage: $1" ;;
+  esac
+}
+
+launch_stage() {
+  local stage=$1 machine price limit_hours
+  stage_setup "$stage"
+  [[ $IMAGE == *@sha256:* ]] || die "the pod image is not pinned by digest"
+  load_env
+  need_env RUNPOD_API_KEY
+  find_python
+  git_commit_to_run
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  fetch_state
+  if ((dry_run == 0)); then reconcile_launches; fi
+
+  if [[ $stage != smoke && $(py finished --launches "$(launches_file)" --stage "$stage") == yes ]]; then
+    log "stage $stage already finished; nothing to launch"
+    return 0
+  fi
+  local live
+  live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
+  [[ -z $live ]] || die "a pod is already running ($live); use '$SCRIPT_NAME status', or stop it first"
+
+  local volume_id='' data_center volume_line
+  volume_line=$(py find-volume --volumes "$tmpdir/volumes.json" --name "$VOLUME_NAME")
+  if [[ -n $volume_line ]]; then
+    volume_id=${volume_line%% *}
+    data_center=${volume_line#* }
+  else
+    [[ $stage == prepare ]] || die "volume $VOLUME_NAME does not exist; run '$SCRIPT_NAME prepare' first"
+    data_center=${PACKEDLM_DATA_CENTER:-}
+    [[ -n $data_center ]] || die "volume $VOLUME_NAME is missing and PACKEDLM_DATA_CENTER (a RunPod data center id) is not set"
+  fi
+
+  local baseline=''
+  if [[ $stage == pretrain ]]; then
+    baseline=$(py smoke-baseline --launches "$(launches_file)") || die "no smoke result is recorded; run '$SCRIPT_NAME smoke' first"
+  fi
+
+  local committed allowed hours cost seconds
+  committed=$(committed_usd) || die "spend could not be worked out"
+  allowed=$(py allowed --cap "$(launch_cap_usd)" --committed "$committed" --price "$price" --limit-hours "$limit_hours") || die "no hours left under the cap (committed \$$committed of \$$CAP_USD)"
+  read -r hours cost seconds <<<"$allowed"
+  local deadline now
+  now=$(now_utc)
+  deadline=$(py add-hours --start "$now" --hours "$hours")
+
+  printf 'stage: %s (%s pod, $%s/hour)\n' "$stage" "$machine" "$price"
+  printf 'commit: %s\nimage: %s\nvolume: %s (%s)\n' "$head_sha" "$IMAGE" "$VOLUME_NAME" "${volume_id:-to be created, ${VOLUME_GB} GB}"
+  printf 'committed so far: $%s of $%s\n' "$committed" "$CAP_USD"
+  printf 'runs at most %s hours, stopped by RunPod at %s\n' "$hours" "$deadline"
+  printf 'maximum cost: $%s\n' "$cost"
+  if ((dry_run)); then
+    if [[ -z $volume_id ]]; then printf 'would create network volume %s in %s\n' "$VOLUME_NAME" "$data_center"; fi
+    printf 'would create pod %s%s and record the launch in .launches.jsonl; nothing was created\n' "$POD_PREFIX" "$stage"
+    return 0
+  fi
+  confirm "$stage"
+
+  if [[ -z $volume_id ]]; then
+    api_ok POST v2/network-volumes "$tmpdir/volume.json" "$(printf '{"name": "%s", "size": %s, "dataCenter": "%s"}' "$VOLUME_NAME" "$VOLUME_GB" "$data_center")"
+    volume_id=$(py json-field id <"$tmpdir/volume.json")
+    log "created volume $VOLUME_NAME ($volume_id)"
+  fi
+
+  local env_args
+  env_args=(--env "PACKEDLM_STAGE=$stage" --env "PACKEDLM_COMMIT=$head_sha" --env "PACKEDLM_REPO_URL=$repo_url"
+    --env "PACKEDLM_SECONDS_ALLOWED=$seconds" --env "WANDB_API_KEY={{ RUNPOD_SECRET_WANDB_API_KEY }}"
+    --env "HF_TOKEN={{ RUNPOD_SECRET_HF_TOKEN }}")
+  if [[ $machine == gpu ]]; then env_args+=(--env "PACKEDLM_DOLLARS_PER_HOUR=$price"); fi
+  if [[ -n $baseline ]]; then env_args+=(--env "PACKEDLM_THROUGHPUT_BASELINE=$baseline"); fi
+  local body
+  body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" "${env_args[@]}")
+  api_ok POST v2/pods "$tmpdir/created.json" "$body"
+  local pod_id pod_cost
+  pod_id=$(py json-field id <"$tmpdir/created.json")
+  pod_cost=$(py json-field cost <"$tmpdir/created.json")
+  append_record "$(py launch-event --pod-id "$pod_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
+  if awk -v got="$pod_cost" -v planned="$price" 'BEGIN { exit !(got > planned + 0.005) }'; then
+    api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+    die "RunPod prices pod $pod_id at \$$pod_cost/hour, above the planned \$$price; deleted it"
+  fi
+  log "created pod $pod_id (stops at $deadline at the latest)"
+  if [[ $stage == smoke ]]; then smoke_wait "$pod_id" "$committed" "$cost"; fi
+}
+
+# The smoke pod keeps running after it writes its result, so this can read it, then deletes the pod.
+smoke_wait() {
+  local pod_id=$1 committed=$2 smoke_cost=$3
+  local poll_seconds=${PACKEDLM_POLL_SECONDS:-$POLL_SECONDS_DEFAULT} poll_limit=${PACKEDLM_POLL_LIMIT:-$POLL_LIMIT_DEFAULT} polls=0 code
+  local command='{"command": ["cat", "/workspace/runs/smoke/result.json"], "timeoutSeconds": 20}'
+  while ((polls < poll_limit)); do
+    polls=$((polls + 1))
+    code=$(api POST "v2/pods/$pod_id/exec" "$tmpdir/exec.json" "$command") || code=000
+    [[ $code != 404 ]] || die "pod $pod_id is gone and left no smoke result; its log is on the volume under logs/"
+    if [[ $code == 2?? && $(py json-field exitCode <"$tmpdir/exec.json") == 0 ]]; then
+      py json-field stdout <"$tmpdir/exec.json" >"$tmpdir/smoke.json"
+      api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+      local total report_status=0
+      total=$(awk -v a="$committed" -v b="$smoke_cost" 'BEGIN { print a + b }')
+      py smoke-report --result "$tmpdir/smoke.json" --committed "$total" --price "$A100_PRICE_USD" --limit "$SMOKE_LIMIT_USD" || report_status=$?
+      [[ $report_status -eq 0 ]] || die "smoke projects the project above \$$SMOKE_LIMIT_USD; decide before pretraining"
+      append_record "$(py smoke-event --result "$tmpdir/smoke.json")"
+      return 0
+    fi
+    sleep "$poll_seconds"
+  done
+  api_ok DELETE "v2/pods/$pod_id" "$tmpdir/reply.json"
+  die "no smoke result came back from pod $pod_id before the poll limit; deleted the pod. Its log is on the volume under logs/"
+}
+
+cmd_secrets() {
+  load_env
+  need_env RUNPOD_API_KEY WANDB_API_KEY HF_TOKEN
+  find_python
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  local name ref code body
+  for name in WANDB_API_KEY HF_TOKEN; do
+    if ((dry_run)); then
+      printf 'would store RunPod secret %s from .env (value not shown)\n' "$name"
+      continue
+    fi
+    ref="ENVV_$name"
+    body=$(printf '%s' "${!ref}" | py secret-body --name "$name")
+    code=$(api POST v2/account/secrets "$tmpdir/reply.json" "$body") || die "could not reach RunPod"
+    case $code in
+      2??) log "stored secret $name; pods read it as {{ RUNPOD_SECRET_$name }}" ;;
+      409) log "secret $name already exists; to change it, delete it in the RunPod console and run this again" ;;
+      *) die "RunPod answered $code for secret $name" ;;
+    esac
+  done
+}
+
+cmd_status() {
+  load_env
+  need_env RUNPOD_API_KEY
+  find_python
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  fetch_state
+  if ((dry_run == 0)); then reconcile_launches; fi
+  local committed live stage
+  committed=$(committed_usd)
+  printf 'cap: $%s.00 (launches stop at $%s, leaving a storage reserve)\n' "$CAP_USD" "$(launch_cap_usd).00"
+  printf 'committed: $%s\n' "$committed"
+  live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
+  printf 'running pods: %s\n' "${live:-none}"
+  for stage in prepare smoke pretrain sft evaluate; do
+    printf 'stage %s finished: %s\n' "$stage" "$(py finished --launches "$(launches_file)" --stage "$stage")"
+  done
+  printf 'smoke throughput: %s\n' "$(py smoke-baseline --launches "$(launches_file)" 2>/dev/null || printf 'not recorded')"
+}
+
+cmd_stop() {
+  load_env
+  need_env RUNPOD_API_KEY
+  find_python
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  local ids id polls poll_limit=${PACKEDLM_POLL_LIMIT:-40} poll_seconds=${PACKEDLM_POLL_SECONDS:-15}
+  ids=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX")
+  [[ -n $ids ]] || {
+    log "no pod is running"
+    return 0
+  }
+  for id in $ids; do
+    if ((dry_run)); then
+      printf 'would ask pod %s for a checkpoint, then terminate it\n' "$id"
+      continue
+    fi
+    log "asking pod $id to save a checkpoint"
+    api_ok POST "v2/pods/$id/exec" "$tmpdir/reply.json" '{"command": ["sh", "-c", "touch /workspace/stop.requested; pkill -TERM -f packedlm.train || true"], "timeoutSeconds": 20}'
+    polls=0
+    while ((polls < poll_limit)); do
+      polls=$((polls + 1))
+      api_ok GET v2/pods "$tmpdir/pods.json"
+      [[ " $(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ') " == *" $id "* ]] || break
+      sleep "$poll_seconds"
+    done
+    log "terminating pod $id"
+    api_ok DELETE "v2/pods/$id" "$tmpdir/reply.json"
+  done
+}
+
+cmd_delete_volume() {
+  load_env
+  need_env RUNPOD_API_KEY
+  find_python
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/$SCRIPT_NAME.XXXXXX")
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  api_ok GET v2/network-volumes "$tmpdir/volumes.json"
+  local live volume_line
+  live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
+  [[ -z $live ]] || die "a pod is running ($live); stop it first"
+  volume_line=$(py find-volume --volumes "$tmpdir/volumes.json" --name "$VOLUME_NAME")
+  [[ -n $volume_line ]] || die "there is no volume called $VOLUME_NAME"
+  printf 'This deletes volume %s (%s) and everything on it: shards, checkpoints, logs.\n' "$VOLUME_NAME" "${volume_line%% *}"
+  if ((dry_run)); then
+    printf 'would delete the volume after you type its name\n'
+    return 0
+  fi
+  confirm "$VOLUME_NAME"
+  api_ok DELETE "v2/network-volumes/${volume_line%% *}" "$tmpdir/reply.json"
+  log "deleted volume $VOLUME_NAME"
+}
+
+main() {
+  local command=''
+  while (($# > 0)); do
+    case $1 in
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      -n | --dry-run) dry_run=1 ;;
+      -?*) usage_error "unknown option: $1" ;;
+      *)
+        [[ -z $command ]] || usage_error "only one command, got '$command' and '$1'"
+        command=$1
+        ;;
+    esac
+    shift
+  done
+  [[ -n $command ]] || usage_error "a command is required"
+  case $command in
+    secrets) cmd_secrets ;;
+    prepare | smoke | pretrain | sft | evaluate) launch_stage "$command" ;;
+    status) cmd_status ;;
+    stop) cmd_stop ;;
+    delete-volume) cmd_delete_volume ;;
+    *) usage_error "unknown command: $command" ;;
+  esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi
