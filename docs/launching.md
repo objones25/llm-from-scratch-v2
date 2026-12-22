@@ -36,6 +36,7 @@ The design is in `docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-des
 ## Stage order
 
 ```
+scripts/launch.sh init
 scripts/launch.sh secrets
 scripts/launch.sh prepare
 scripts/launch.sh smoke
@@ -49,6 +50,7 @@ Add `--dry-run` before any command to print what it would create and its maximum
 
 | Command | What it does | Machine | Maximum cost on an untouched budget |
 |---|---|---|---|
+| `init` | Step 0, once. Creates the empty launch record `.launches.jsonl` in this checkout. It refuses if the file already exists, and calls no API. | none | $0 |
 | `secrets` | Stores `WANDB_API_KEY` and `HF_TOKEN` from `.env` as RunPod secrets with the same names. Pods read them as `{{ RUNPOD_SECRET_<name> }}`. A secret that already exists is left alone. | none | $0 |
 | `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
 | `smoke` | 200 pretraining steps with a forced crash and resume and with validation and sampling every 100 steps; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
@@ -76,8 +78,14 @@ shows up in billing (pods and volume) always counts against the full $250.
 
 Before each launch it checks that the two RunPod secrets the pod reads (`WANDB_API_KEY`, `HF_TOKEN`) exist, so
 a missing one fails before any money is committed. It also reads RunPod billing for pods and for network volumes
-since 2026-12-21, and refuses if either cannot be read. It then adds the maximum cost of every earlier launch that
-billing has not yet seen.
+by the day from midnight UTC of 2026-12-21 (`startTime=2026-12-21T00:00:00Z&bucketSize=day`), and refuses if either
+cannot be read. RunPod snaps `startTime` down and `endTime` up to the edges of the `bucketSize` bucket they fall in
+(`https://api.runpod.io/v2/openapi.json`, parameters of `GET /v2/billing/pods`, read 2026-12-22), so a month bucket
+once returned all of December, $63.08 from before this project. The launcher therefore sums the records' own
+`totalAmount` and refuses any answer that holds a bucket starting before 2026-12-21, a bucket longer than a day, a
+second page, or totals that differ from the sum of the records. Spend of the account's older volume since
+2026-12-21 (about $0.03 a day when this was written) is counted against the cap on purpose. It then adds the maximum
+cost of every earlier launch that billing has not yet seen.
 
 Billing is assumed to lag by 2 hours, a figure that has not been checked against a real account. A launch is
 therefore counted at its maximum until billing reaches the end of its allowed window, or until the launcher saw
@@ -95,7 +103,9 @@ the launcher was killed and left the folder behind, remove it (`rmdir .launches.
 running.
 
 If `.launches.jsonl` is missing while billing shows spend, the launcher refuses, because it cannot tell what the
-spend belonged to. Restore the file; do not create an empty one to get past this.
+spend belonged to. Before the first launch, run `scripts/launch.sh init` (step 0): it creates the empty file, and only
+if there is none. If the file is lost later, restore it from a copy; do not run `init` to get past the refusal, since
+an empty record forgets every pod that may still be unbilled. The record belongs to the checkout it sits in (`PACKEDLM_LAUNCHES_FILE` points elsewhere), so run every launch from the same one.
 
 What remains of the $240, divided by the pod's hourly price and rounded down to whole minutes, is the number of
 hours the new pod may run, capped by the stage limit in the table. If less than a minute remains the launcher

@@ -33,6 +33,7 @@ data=$(printf '%s\n' "$config" | sed -n 's/^data = "\(.*\)"$/\1/p' | sed -e "s/\
 path=${url#https://api.runpod.io}
 path=${path%%\?*}
 printf '%s %s\n' "$method" "$path" >>"$state/calls.log"
+printf '%s %s\n' "$method" "$url" >>"$state/urls.log"
 if [[ -n $data ]]; then printf '%s\n' "$data" >"$state/body.$(wc -l <"$state/calls.log" | tr -d ' ')"; fi
 printf '%s\n' "$config" >"$state/last_config"
 

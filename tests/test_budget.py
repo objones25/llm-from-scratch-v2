@@ -159,34 +159,117 @@ def test_allowed_hours_rejects_inputs_that_cannot_be_true(cap: float, committed:
 
 # --- reading the RunPod answers -----------------------------------------------------------------------------------
 
-BILLING = json.dumps(
-    {
-        "records": [],
-        "metadata": {
-            "query": {"startTime": "2026-12-21T00:00:00Z", "endTime": "2026-12-23T00:00:00Z", "bucketSize": "day"},
-            "recordCount": 0,
-            "uniquePodCount": 0,
-            "totals": {"totalAmount": 12.34, "gpuAmount": 11.1, "cpuAmount": 0, "diskAmount": 1.24},
-        },
+PROJECT_START = datetime(2026, 12, 21, tzinfo=UTC)
+
+
+def _day_record(day: str, amount: float, podish: str = "pod-a") -> dict[str, object]:
+    start = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    return {
+        "startTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "endTime": (start + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "podId": podish,
+        "totalAmount": amount,
+        "gpuAmount": 0,
+        "cpuAmount": 0,
+        "diskAmount": amount,
+        "timeBilledMs": 0,
+        "diskSpaceBilledGb": 10,
     }
-)
+
+
+def _billing(records: list[dict[str, object]], total: float | None = None, **extra: object) -> str:
+    """A GET /v2/billing/pods answer: the records and the totals RunPod computes over them."""
+    amount = sum(float(str(r["totalAmount"])) for r in records) if total is None else total
+    metadata = {"query": {}, "recordCount": len(records), "totals": {"totalAmount": amount}}
+    return json.dumps({"records": records, "metadata": metadata, **extra})
+
+
+# What RunPod answered on 2026-12-22 when the launcher asked for bucketSize=month: one bucket for all of December,
+# $63.08 of it from before this project.
+DECEMBER_MONTH_BUCKET = {
+    "startTime": "2026-12-01T00:00:00Z",
+    "endTime": "2027-01-01T00:00:00Z",
+    "podId": "old-pod",
+    "totalAmount": 63.0805,
+    "gpuAmount": 49.11,
+    "cpuAmount": 0,
+    "diskAmount": 13.97,
+    "timeBilledMs": 1,
+    "diskSpaceBilledGb": 50,
+}
+BILLING = _billing([_day_record("2026-12-21", 12.34)])
+BILLING_ZERO = _billing([])
 
 
 def test_billing_total_is_read_from_the_totals():
-    assert budget.billing_total(BILLING) == pytest.approx(12.34)
+    assert budget.billing_total(BILLING, since=PROJECT_START) == pytest.approx(12.34)
+
+
+def test_billing_total_sums_the_day_buckets_from_the_project_start():
+    text = _billing(
+        [_day_record("2026-12-21", 0.03), _day_record("2026-12-22", 0.03), _day_record("2026-12-22", 1.5, "p2")]
+    )
+
+    assert budget.billing_total(text, since=PROJECT_START) == pytest.approx(1.56)
+
+
+def test_a_month_bucket_that_starts_before_the_project_is_refused_not_counted():
+    text = _billing([DECEMBER_MONTH_BUCKET])
+
+    with pytest.raises(BudgetError, match="starts before"):
+        budget.billing_total(text, since=PROJECT_START)
+
+
+def test_a_day_bucket_before_the_project_start_is_refused():
+    text = _billing([_day_record("2026-12-20", 0.03), _day_record("2026-12-21", 0.03)])
+
+    with pytest.raises(BudgetError, match="2026-12-20"):
+        budget.billing_total(text, since=PROJECT_START)
+
+
+def test_a_bucket_longer_than_a_day_is_refused_even_when_it_starts_on_time():
+    week = {**_day_record("2026-12-21", 5.0), "endTime": "2026-12-28T00:00:00Z"}
+
+    with pytest.raises(BudgetError, match="not a day bucket"):
+        budget.billing_total(_billing([week]), since=PROJECT_START)
+
+
+def test_billing_with_a_second_page_is_refused():
+    text = _billing([_day_record("2026-12-21", 1.0)], pagination={"hasNextPage": True, "nextCursor": "x"})
+
+    with pytest.raises(BudgetError, match="more than one page"):
+        budget.billing_total(text, since=PROJECT_START)
+
+
+def test_totals_that_do_not_match_the_records_are_refused_as_a_partial_answer():
+    text = _billing([_day_record("2026-12-21", 1.0)], total=9.0)
+
+    with pytest.raises(BudgetError, match="totals"):
+        budget.billing_total(text, since=PROJECT_START)
+
+
+def test_a_bucket_time_without_a_timezone_is_refused():
+    naive = {**_day_record("2026-12-21", 1.0), "startTime": "2026-12-21T00:00:00"}
+
+    with pytest.raises(BudgetError, match="timezone"):
+        budget.billing_total(_billing([naive]), since=PROJECT_START)
+
+
+def test_no_records_and_no_spend_is_zero():
+    assert budget.billing_total(BILLING_ZERO, since=PROJECT_START) == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize("text", ["", "not json", "[]", '{"records": []}', '{"metadata": {"totals": {}}}'])
 def test_unreadable_billing_raises(text: str):
     with pytest.raises(BudgetError, match="billing"):
-        budget.billing_total(text)
+        budget.billing_total(text, since=PROJECT_START)
 
 
 def test_a_billing_total_that_is_not_a_number_raises():
-    text = json.dumps({"metadata": {"totals": {"totalAmount": "12"}}})
+    record = {**_day_record("2026-12-21", 1.0), "totalAmount": "12"}
 
     with pytest.raises(BudgetError, match="billing"):
-        budget.billing_total(text)
+        budget.billing_total(_billing([record], total=12.0), since=PROJECT_START)
 
 
 def _pod(pod_id: str, name: str, status: str) -> dict[str, object]:
@@ -953,9 +1036,10 @@ def test_committed_refuses_a_missing_launch_file_when_billing_shows_spend(
     billing = tmp_path / "billing.json"
     billing.write_text(BILLING)
     volumes = tmp_path / "volumes.json"
-    volumes.write_text(BILLING.replace("12.34", "0"))
+    volumes.write_text(BILLING_ZERO)
     argv = ["committed", "--launches", str(tmp_path / "nope.jsonl"), "--pod-billing", str(billing)]
     argv += ["--volume-billing", str(volumes), "--now", "2026-12-23T00:00:00Z", "--lag-hours", "2"]
+    argv += ["--billing-since", "2026-12-21T00:00:00Z"]
 
     code = budget.main(argv)
 
@@ -963,13 +1047,44 @@ def test_committed_refuses_a_missing_launch_file_when_billing_shows_spend(
     assert "no launch record" in capsys.readouterr().err
 
 
+def test_committed_refuses_todays_month_bucket_instead_of_counting_the_old_spend(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    month = tmp_path / "month.json"
+    month.write_text(_billing([DECEMBER_MONTH_BUCKET]))
+    launches = tmp_path / "launches.jsonl"
+    launches.write_text("")
+    argv = ["committed", "--launches", str(launches), "--pod-billing", str(month), "--volume-billing", str(month)]
+    argv += ["--now", "2026-12-22T12:00:00Z", "--lag-hours", "2", "--billing-since", "2026-12-21T00:00:00Z"]
+
+    assert budget.main(argv) == 2
+    assert "starts before" in capsys.readouterr().err
+
+
+def test_committed_counts_the_day_buckets_since_the_project_start_and_a_launch_file_may_be_empty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    pods = tmp_path / "pods.json"
+    pods.write_text(_billing([_day_record("2026-12-21", 0.03), _day_record("2026-12-22", 0.02)]))
+    volumes = tmp_path / "volumes.json"
+    volumes.write_text(_billing([_day_record("2026-12-22", 0.01)]))
+    launches = tmp_path / "launches.jsonl"
+    launches.write_text("")
+    argv = ["committed", "--launches", str(launches), "--pod-billing", str(pods), "--volume-billing", str(volumes)]
+    argv += ["--now", "2026-12-22T12:00:00Z", "--lag-hours", "2", "--billing-since", "2026-12-21T00:00:00Z"]
+
+    assert budget.main(argv) == 0
+    assert capsys.readouterr().out.strip() == "0.06"
+
+
 def test_committed_accepts_a_missing_launch_file_when_nothing_was_billed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     zero = tmp_path / "zero.json"
-    zero.write_text(BILLING.replace("12.34", "0"))
+    zero.write_text(BILLING_ZERO)
     argv = ["committed", "--launches", str(tmp_path / "nope.jsonl"), "--pod-billing", str(zero)]
     argv += ["--volume-billing", str(zero), "--now", "2026-12-23T00:00:00Z", "--lag-hours", "2"]
+    argv += ["--billing-since", "2026-12-21T00:00:00Z"]
 
     assert budget.main(argv) == 0
     assert capsys.readouterr().out.strip() == "0.00"

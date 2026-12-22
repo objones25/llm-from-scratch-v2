@@ -44,9 +44,10 @@ setup() {
   cd "$BATS_TEST_TMPDIR"
 }
 
+# set_billing TOTAL: pod billing of TOTAL dollars in one day bucket of the project's first day, nothing for volumes
 set_billing() {
   local total=$1
-  printf '{"records": [], "metadata": {"query": {}, "recordCount": 0, "uniquePodCount": 0, "totals": {"totalAmount": %s, "gpuAmount": 0, "cpuAmount": 0, "diskAmount": 0}}}' "$total" >"$FAKE_STATE/billing_pods.json"
+  printf '{"records": [{"startTime": "2026-12-21T00:00:00Z", "endTime": "2026-12-22T00:00:00Z", "podId": "p1", "totalAmount": %s, "gpuAmount": %s, "cpuAmount": 0, "diskAmount": 0, "timeBilledMs": 1, "diskSpaceBilledGb": 10}], "metadata": {"query": {}, "recordCount": 1, "uniquePodCount": 1, "totals": {"totalAmount": %s, "gpuAmount": %s, "cpuAmount": 0, "diskAmount": 0}}}' "$total" "$total" "$total" "$total" >"$FAKE_STATE/billing_pods.json"
   printf '{"records": [], "metadata": {"query": {}, "recordCount": 0, "uniqueNetworkVolumeCount": 0, "totals": {"totalAmount": 0, "standardAmount": 0, "highPerformanceAmount": 0}}}' >"$FAKE_STATE/billing_volumes.json"
 }
 
@@ -632,4 +633,57 @@ smoke_result() { # a good smoke result as the pod's exec answer
   typed smoke smoke
   [ "$status" -eq 0 ]
   [[ $output == *"smoke throughput"* ]]
+}
+
+# ---- billing by day, and init ----
+
+@test "billing is requested by the day from midnight of the project's first day" {
+  record_smoke
+  run -0 /bin/bash "$LAUNCH" status
+  grep -q 'GET https://api.runpod.io/v2/billing/pods?startTime=2026-12-21T00:00:00Z&endTime=.*&bucketSize=day' "$FAKE_STATE/urls.log"
+  grep -q 'GET https://api.runpod.io/v2/billing/network-volumes?startTime=2026-12-21T00:00:00Z&endTime=.*&bucketSize=day' "$FAKE_STATE/urls.log"
+  ! grep -q 'bucketSize=month' "$FAKE_STATE/urls.log"
+}
+
+@test "a month bucket in the billing answer is refused, never counted" {
+  record_smoke
+  printf '{"records": [{"startTime": "2026-12-01T00:00:00Z", "endTime": "2027-01-01T00:00:00Z", "podId": "old", "totalAmount": 63.08, "gpuAmount": 49.11, "cpuAmount": 0, "diskAmount": 13.97, "timeBilledMs": 1, "diskSpaceBilledGb": 50}], "metadata": {"query": {}, "recordCount": 1, "totals": {"totalAmount": 63.08}}}' >"$FAKE_STATE/billing_pods.json"
+  run /bin/bash "$LAUNCH" status
+  [ "$status" -ne 0 ]
+  [[ $output == *"starts before"* ]]
+}
+
+@test "day buckets of a few cents are counted" {
+  record_smoke
+  set_billing 0.03
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"committed: \$0.03"* ]]
+}
+
+@test "init creates an empty launch record when there is none" {
+  rm -f "$ROOT/.launches.jsonl"
+  run -0 /bin/bash "$LAUNCH" init
+  [ -e "$ROOT/.launches.jsonl" ]
+  [ ! -s "$ROOT/.launches.jsonl" ]
+  [[ $(calls) == "" ]]
+}
+
+@test "init refuses when a launch record exists, and leaves it alone" {
+  record_smoke
+  before=$(cat "$ROOT/.launches.jsonl")
+  run /bin/bash "$LAUNCH" init
+  [ "$status" -ne 0 ]
+  [[ $output == *"already exists"* ]]
+  [[ $(cat "$ROOT/.launches.jsonl") == "$before" ]]
+}
+
+@test "with init done, billing of a few cents from before any launch is allowed" {
+  rm -f "$ROOT/.launches.jsonl"
+  set_billing 0.05
+  run /bin/bash "$LAUNCH" status
+  [ "$status" -ne 0 ]
+  [[ $output == *"no launch record"* ]]
+  run -0 /bin/bash "$LAUNCH" init
+  run -0 /bin/bash "$LAUNCH" status
+  [[ $output == *"committed: \$0.05"* ]]
 }

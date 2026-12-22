@@ -19,11 +19,11 @@ readonly SCRIPT_DIR ROOT
 
 # ---- settings (the numbers come from docs/superpowers/specs/2026-12-21-packed-pretraining-rerun-design.md) ----
 
-readonly CAP_USD=250            # total RunPod spend for the project
-readonly STORAGE_RESERVE_USD=10 # kept back from launches for the volume's monthly cost
-readonly SMOKE_LIMIT_USD=235    # smoke fails when the projected project total is above this
-readonly BILLING_LAG_HOURS=2    # assumed delay before a pod's cost shows in billing (unverified)
-readonly BILLING_SINCE=2026-12-21T00:00:00Z
+readonly CAP_USD=250                        # total RunPod spend for the project
+readonly STORAGE_RESERVE_USD=10             # kept back from launches for the volume's monthly cost
+readonly SMOKE_LIMIT_USD=235                # smoke fails when the projected project total is above this
+readonly BILLING_LAG_HOURS=2                # assumed delay before a pod's cost shows in billing (unverified)
+readonly BILLING_SINCE=2026-12-21T00:00:00Z # midnight UTC of the project's first day; billing is read by the day from here
 readonly API=https://api.runpod.io
 readonly VOLUME_NAME=packedlm-v2
 readonly VOLUME_GB=80 # holds the data, the pretraining checkpoint, final weights and the SFT run (ruling R35)
@@ -66,6 +66,7 @@ usage() {
 Usage: $SCRIPT_NAME [--dry-run] COMMAND
 
 Commands:
+  init           create the empty launch record .launches.jsonl (once, before the first launch)
   secrets        store WANDB_API_KEY and HF_TOKEN from .env as RunPod secrets
   prepare        CPU pod: create the volume if missing, build the data shards
   smoke          A100 pod: 200 steps, kill at step 120, resume; prints throughput and projected cost
@@ -202,9 +203,9 @@ fetch_state() {
   now=$(now_utc)
   api_ok GET v2/pods "$tmpdir/pods.json"
   api_ok GET v2/network-volumes "$tmpdir/volumes.json"
-  api_ok GET "v2/billing/pods?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_pods.json" \
+  api_ok GET "v2/billing/pods?startTime=$BILLING_SINCE&endTime=$now&bucketSize=day" "$tmpdir/billing_pods.json" \
     || die "billing could not be read; refusing because spend would be a guess"
-  api_ok GET "v2/billing/network-volumes?startTime=$BILLING_SINCE&endTime=$now&bucketSize=month" "$tmpdir/billing_volumes.json" \
+  api_ok GET "v2/billing/network-volumes?startTime=$BILLING_SINCE&endTime=$now&bucketSize=day" "$tmpdir/billing_volumes.json" \
     || die "billing could not be read; refusing because spend would be a guess"
 }
 
@@ -236,7 +237,7 @@ reconcile_launches() {
 }
 
 committed_usd() {
-  py committed --launches "$(launches_file)" --pod-billing "$tmpdir/billing_pods.json" --volume-billing "$tmpdir/billing_volumes.json" --now "$(now_utc)" --lag-hours "$BILLING_LAG_HOURS"
+  py committed --launches "$(launches_file)" --pod-billing "$tmpdir/billing_pods.json" --volume-billing "$tmpdir/billing_volumes.json" --now "$(now_utc)" --lag-hours "$BILLING_LAG_HOURS" --billing-since "$BILLING_SINCE"
 }
 
 launch_cap_usd() { awk -v c="$CAP_USD" -v r="$STORAGE_RESERVE_USD" 'BEGIN { print c - r }'; }
@@ -456,6 +457,20 @@ smoke_abort() { # smoke_abort POD_ID REASON: a pod that cannot be asked for its 
   die "$2; deleted pod $1. Its log is on the volume under logs/"
 }
 
+# The launch record is the only thing that says what earlier billing belongs to, so a missing one is an error once
+# anything is billed. Creating it is a separate, typed step, and only when there is none.
+cmd_init() {
+  local file
+  file=$(launches_file)
+  [[ ! -e $file ]] || die "$file already exists; init only creates a missing launch record"
+  if ((dry_run)); then
+    printf 'would create the empty launch record %s\n' "$file"
+    return 0
+  fi
+  : >"$file" || die "could not create $file"
+  log "created the empty launch record $file"
+}
+
 cmd_secrets() {
   load_env
   need_env RUNPOD_API_KEY WANDB_API_KEY HF_TOKEN
@@ -569,6 +584,7 @@ main() {
   done
   [[ -n $command ]] || usage_error "a command is required"
   case $command in
+    init) cmd_init ;;
     secrets) cmd_secrets ;;
     prepare | smoke | pretrain | sft | evaluate) launch_stage "$command" ;;
     status) cmd_status ;;

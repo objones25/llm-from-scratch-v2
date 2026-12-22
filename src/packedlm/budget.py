@@ -140,15 +140,57 @@ def _load(text: str, what: str) -> Mapping[str, Any]:
     return body
 
 
-def billing_total(text: str) -> float:
-    """``metadata.totals.totalAmount`` of a ``GET /v2/billing/pods`` or ``/network-volumes`` answer."""
+def _amount(record: Mapping[str, Any], key: str, what: str) -> float:
+    value = record.get(key)
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+        raise BudgetError(f"{what} has no usable {key}")
+    return float(value)
+
+
+def _bucket_time(record: Mapping[str, Any], key: str) -> datetime:
+    value = record.get(key)
+    if not isinstance(value, str):
+        raise BudgetError(f"a billing record has no {key}")
+    return _instant(value)
+
+
+def billing_total(text: str, *, since: datetime) -> float:
+    """Dollars in a ``GET /v2/billing/pods`` or ``/network-volumes`` answer, summed over its day buckets.
+
+    RunPod snaps ``startTime`` and ``endTime`` to the edges of ``bucketSize`` buckets (OpenAPI document, list billing
+    parameters), so a month bucket takes in spend from before the project. Every record must therefore be a bucket of
+    at most one day that starts at or after ``since``; anything else is refused, not counted. The answer's own totals
+    must equal the sum of its records, which catches a cut-off answer.
+    """
+    if since.tzinfo is None:
+        raise BudgetError("the billing start has no timezone")
     body = _load(text, "billing answer")
+    _check_one_page(body, "billing answer")
+    records = _as_list(body.get("records"))
+    if records is None:
+        raise BudgetError("billing answer has no records list")
+    total = 0.0
+    for raw in records:
+        record = _as_dict(raw)
+        if record is None:
+            raise BudgetError("billing answer has a record that is not an object")
+        start, end = _bucket_time(record, "startTime"), _bucket_time(record, "endTime")
+        if start < since:
+            raise BudgetError(
+                f"billing bucket {start.isoformat()} starts before the project start {since.isoformat()}: "
+                "it includes spend from before the project, so it is not counted"
+            )
+        if end - start > timedelta(days=1):
+            raise BudgetError(f"billing bucket {start.isoformat()} to {end.isoformat()} is not a day bucket")
+        total += _amount(record, "totalAmount", "a billing record")
     metadata = _as_dict(body.get("metadata"))
     totals = _as_dict(metadata.get("totals")) if metadata else None
-    total = totals.get("totalAmount") if totals else None
-    if isinstance(total, bool) or not isinstance(total, int | float) or not math.isfinite(total) or total < 0:
+    if totals is None:
         raise BudgetError("billing answer has no usable metadata.totals.totalAmount")
-    return float(total)
+    stated = _amount(totals, "totalAmount", "billing metadata.totals")
+    if abs(stated - total) > max(0.01, 1e-4 * total):
+        raise BudgetError(f"billing totals say ${stated:.2f} but the records add up to ${total:.2f}: partial answer")
+    return total
 
 
 def _check_one_page(body: Mapping[str, Any], what: str) -> None:
@@ -648,7 +690,7 @@ def _build_parser() -> argparse.ArgumentParser:
         for flag in flags:
             command.add_argument(f"--{flag}", required=True)
 
-    add("committed", "launches", "pod-billing", "volume-billing", "now", "lag-hours")
+    add("committed", "launches", "pod-billing", "volume-billing", "now", "lag-hours", "billing-since")
     add("allowed", "cap", "committed", "price", "limit-hours")
     add("live-pods", "pods", "prefix")
     add("find-volume", "volumes", "name")
@@ -735,7 +777,10 @@ def _curl_config_from_stdin(args: argparse.Namespace) -> str:
 def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the command name
     command: str = args.command
     if command == "committed":
-        billed = billing_total(_text(args.pod_billing)) + billing_total(_text(args.volume_billing))
+        since = _instant(args.billing_since)
+        billed = billing_total(_text(args.pod_billing), since=since) + billing_total(
+            _text(args.volume_billing), since=since
+        )
         if billed > 0 and not Path(args.launches).exists():
             raise BudgetError(
                 f"no launch record at {args.launches}, but billing shows ${billed:.2f} spent: "
@@ -743,7 +788,7 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
             )
         as_of = datetime.fromisoformat(args.now) - timedelta(hours=float(args.lag_hours))
         total = committed_spend(billed, read_launches(_launch_lines(args.launches)), as_of)
-        return f"{math.ceil(total * 100) / 100:.2f}"
+        return f"{math.ceil(round(total * 100, 6)) / 100:.2f}"
     if command == "allowed":
         hours = allowed_hours(float(args.cap), float(args.committed), float(args.price), float(args.limit_hours))
         cost = math.ceil(hours * float(args.price) * 100) / 100
