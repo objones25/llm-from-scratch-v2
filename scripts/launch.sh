@@ -363,23 +363,43 @@ launch_stage() {
     --env "HF_TOKEN={{ RUNPOD_SECRET_HF_TOKEN }}")
   if [[ $machine == gpu ]]; then env_args+=(--env "PACKEDLM_DOLLARS_PER_HOUR=$price"); fi
   if [[ -n $baseline ]]; then env_args+=(--env "PACKEDLM_THROUGHPUT_BASELINE=$baseline"); fi
-  local body
-  body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" "${env_args[@]}")
-
   # Look again just before creating: the confirmation can take minutes, and another pod must not slip in.
   api_ok GET v2/pods "$tmpdir/pods.json"
   live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
   [[ -z $live ]] || die "a pod appeared while waiting for the confirmation ($live); nothing was created"
 
-  # Write the launch down first, at its maximum cost, so a pod that exists can never be missing from the record.
-  local intent_id code pod_id pod_cost
-  intent_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
-  append_record "$(py intent-event --intent-id "$intent_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
-  code=$(api POST v2/pods "$tmpdir/created.json" "$body") || code=000
-  case $code in
-    2??) ;;
-    *) recover_create "$stage" "$intent_id" "$code" "RunPod answered ${code}: $(head -c 500 "$tmpdir/created.json" 2>/dev/null || true)" ;;
-  esac
+  # A create request names one machine. A CPU stage tries each CPU choice in turn while RunPod reports no capacity;
+  # a GPU stage has one choice (the A100), so the comparison's hardware never changes silently.
+  local choices=('') choice line body intent_id code pod_id pod_cost created=0 cpu_args
+  if [[ $machine == cpu ]]; then
+    choices=()
+    while IFS= read -r line; do choices+=("$line"); done < <(py cpu-options)
+  fi
+  for choice in "${choices[@]}"; do
+    cpu_args=()
+    if [[ -n $choice ]]; then cpu_args=(--cpu "$choice"); fi
+    body=$(py pod-body --name "$POD_PREFIX$stage" --image "$IMAGE" --machine "$machine" --volume-id "$volume_id" --data-center "$data_center" --stop-at "$deadline" --start-command "$START_COMMAND" ${cpu_args[@]+"${cpu_args[@]}"} "${env_args[@]}")
+
+    # Write the launch down first, at its maximum cost, so a pod that exists can never be missing from the record.
+    intent_id="$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
+    append_record "$(py intent-event --intent-id "$intent_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
+    code=$(api POST v2/pods "$tmpdir/created.json" "$body") || code=000
+    if [[ $code == 400 ]] && grep -q 'no longer any instances available' "$tmpdir/created.json" 2>/dev/null; then
+      refused_without_pod "$stage" "$intent_id" "$code" "RunPod answered 400 with no capacity"
+      if [[ -n $choice ]]; then log "no capacity for ${choice%%:*} with ${choice##*:} vCPUs; trying the next choice"; fi
+      continue
+    fi
+    case $code in
+      2??) ;;
+      *) recover_create "$stage" "$intent_id" "$code" "RunPod answered ${code}: $(head -c 500 "$tmpdir/created.json" 2>/dev/null || true)" ;;
+    esac
+    created=1
+    break
+  done
+  if ((created == 0)); then
+    if [[ $machine == cpu ]]; then die "RunPod has no capacity for any CPU choice ($(py cpu-options | tr '\n' ' ')); nothing was created, try again later"; fi
+    die "RunPod has no capacity for the GPU in $data_center; nothing was created, try again later"
+  fi
   pod_id=$(py json-field id <"$tmpdir/created.json") || recover_create "$stage" "$intent_id" "$code" "the answer has no pod id"
   pod_cost=$(py json-field cost <"$tmpdir/created.json") || pod_cost=''
   append_record "$(py launch-event --intent-id "$intent_id" --pod-id "$pod_id" --stage "$stage" --started "$now" --deadline "$deadline" --max-cost "$cost" --price "$price" --commit "$head_sha")"
@@ -389,6 +409,16 @@ launch_stage() {
   fi
   log "created pod $pod_id (stops at $deadline at the latest)"
   if [[ $stage == smoke ]]; then smoke_wait "$pod_id" "$committed" "$cost"; fi
+}
+
+# After RunPod refused a create for lack of capacity: if a pod was made anyway, recover_create records it, deletes
+# it and exits; otherwise the intent is voided so it stops counting.
+refused_without_pod() { # refused_without_pod STAGE INTENT_ID HTTP_CODE REASON
+  local stage=$1 intent_id=$2 code=$3 reason=$4 adopted
+  api_ok GET v2/pods "$tmpdir/pods.json"
+  adopted=$(py adopt --launches "$(launches_file)" --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX")
+  if [[ -n $adopted ]]; then recover_create "$stage" "$intent_id" "$code" "$reason"; fi
+  append_record "$(py void-event --intent-id "$intent_id")"
 }
 
 # After a create request that failed, or whose answer could not be read: look for the pod it may have made. Any

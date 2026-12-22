@@ -1110,3 +1110,20 @@ def test_missing_secrets_are_named_ignoring_case():
 def test_an_unreadable_secret_list_raises_instead_of_looking_empty(text: str):
     with pytest.raises(BudgetError, match="secret"):
         budget.missing_secrets(text, ["A"])
+
+
+def test_a_cpu_pod_can_ask_for_another_listed_flavor_and_size():
+    body = _body(machine="cpu", cpu=("cpu3c", 8))
+
+    assert body["cpu"] == {"id": "cpu3c", "vcpuCount": 8}
+
+
+@pytest.mark.parametrize("cpu", [("cpu5c", 6), ("cpu9x", 16)])
+def test_a_cpu_choice_outside_the_fallback_list_is_refused(cpu: tuple[str, int]):
+    with pytest.raises(budget.BudgetError, match=r"^cpu choice .* is not in CPU_OPTIONS"):
+        _body(machine="cpu", cpu=cpu)
+
+
+def test_a_gpu_pod_refuses_a_cpu_choice():
+    with pytest.raises(budget.BudgetError, match=r"^a cpu choice is only for cpu pods"):
+        _body(machine="gpu", cpu=("cpu5c", 16))

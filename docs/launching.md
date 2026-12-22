@@ -52,7 +52,7 @@ Add `--dry-run` before any command to print what it would create and its maximum
 |---|---|---|---|
 | `init` | Step 0, once. Creates the empty launch record `.launches.jsonl` in this checkout. It refuses if the file already exists, and calls no API. | none | $0 |
 | `secrets` | Stores `WANDB_API_KEY` and `HF_TOKEN` from `.env` as RunPod secrets with the same names. Pods read them as `{{ RUNPOD_SECRET_<name> }}`. A secret that already exists is left alone. | none | $0 |
-| `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
+| `prepare` | Creates the 80 GB network volume `packedlm-v2` if it is missing, then builds the validation, pretraining and SFT data under `/workspace/data`. If RunPod has no capacity for a CPU machine, it tries the next in `CPU_OPTIONS` (`src/packedlm/budget.py`): cpu5c, cpu5g, then cpu3c, each with 16 then 8 vCPUs. GPU stages never fall back: they ask for the A100 only. | CPU pod, up to 8 h at an assumed $1.50/h | $12.00 |
 | `smoke` | 200 pretraining steps with a forced crash and resume and with validation and sampling every 100 steps; reads the result, deletes its pod, prints the projection. | A100 SXM, up to 1.5 h at $2.19/h | $3.29 |
 | `pretrain` | Starts or resumes pretraining. Needs a recorded smoke result, which supplies the throughput alert baseline. | A100 SXM, up to 95 h | $208.05 |
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |

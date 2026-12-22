@@ -55,7 +55,14 @@ case "$method $path" in
     if [[ -n ${FAKE_LAUNCHES-} && -e $FAKE_LAUNCHES ]]; then grep -c '"event": "intent"' "$FAKE_LAUNCHES" >"$state/intents_at_create" || true; fi
     if [[ -e $state/pods_after_create.json ]]; then cat "$state/pods_after_create.json" >"$state/pods.json"; fi
     if [[ -e $state/create_timeout ]]; then exit 28; fi
-    if [[ -e $state/create_error ]]; then
+    no_capacity=0
+    if [[ -e $state/create_no_capacity ]]; then no_capacity=$(cat "$state/create_no_capacity"); fi
+    if ((no_capacity > 0)); then
+      printf '%s\n' "$((no_capacity - 1))" >"$state/create_no_capacity"
+      printf '%s\n' "$data" >>"$state/refused_bodies.log"
+      code=400
+      reply='{"detail":"There are no longer any instances available with the requested specifications. Please refresh and try again.","status":400,"title":"Bad Request"}'
+    elif [[ -e $state/create_error ]]; then
       code=$(cat "$state/create_error")
       reply='{"error": "refused"}'
     else

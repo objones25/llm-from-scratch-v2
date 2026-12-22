@@ -695,3 +695,31 @@ smoke_result() { # a good smoke result as the pod's exec answer
   run -0 /bin/bash "$LAUNCH" status
   [[ $output == *"committed: \$0.05"* ]]
 }
+
+@test "prepare falls back to the next CPU choice when RunPod has no capacity, and voids each refused intent" {
+  printf '2\n' >"$FAKE_STATE/create_no_capacity"
+  typed prepare prepare
+  [ "$status" -eq 0 ]
+  [[ $(sed -n 1p "$FAKE_STATE/refused_bodies.log") == *'"cpu": {"id": "cpu5c", "vcpuCount": 16}'* ]]
+  [[ $(sed -n 2p "$FAKE_STATE/refused_bodies.log") == *'"cpu": {"id": "cpu5c", "vcpuCount": 8}'* ]]
+  [ "$(grep -c '"event": "intent_void"' "$ROOT/.launches.jsonl")" -eq 2 ]
+  [ "$(grep -c '"event": "launch"' "$ROOT/.launches.jsonl")" -eq 1 ]
+  [[ $output == *"no capacity for cpu5c with 16 vCPUs"* ]]
+}
+
+@test "prepare stops when no CPU choice has capacity" {
+  printf '99\n' >"$FAKE_STATE/create_no_capacity"
+  typed prepare prepare
+  [ "$status" -ne 0 ]
+  [ "$(wc -l <"$FAKE_STATE/refused_bodies.log" | tr -d ' ')" -eq 6 ]
+  [ "$(grep -c '"event": "intent_void"' "$ROOT/.launches.jsonl")" -eq 6 ]
+  [[ $output == *"RunPod has no capacity for any CPU choice"* ]]
+}
+
+@test "a GPU stage does not fall back when RunPod has no capacity" {
+  record_smoke
+  printf '99\n' >"$FAKE_STATE/create_no_capacity"
+  typed pretrain pretrain
+  [ "$status" -ne 0 ]
+  [ "$(wc -l <"$FAKE_STATE/refused_bodies.log" | tr -d ' ')" -eq 1 ]
+}

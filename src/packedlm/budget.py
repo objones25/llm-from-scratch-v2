@@ -447,6 +447,16 @@ def curl_config(method: str, url: str, key: str, body: str | None) -> str:
 GPU_ID = "NVIDIA A100-SXM4-80GB"
 MIN_CUDA_VERSION = "13.0"  # the locked torch wheels bring CUDA 13 libraries, which need a driver for 13
 CPU_ID, CPU_VCPUS = "cpu5c", 16
+# The CPU flavors and sizes prepare may run on, in the order launch.sh tries them when RunPod has no capacity for one
+# (a create request names a single flavor and size). The price check still applies to each.
+CPU_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("cpu5c", 16),
+    ("cpu5c", 8),
+    ("cpu5g", 16),
+    ("cpu5g", 8),
+    ("cpu3c", 16),
+    ("cpu3c", 8),
+)
 CONTAINER_DISK_GB = 30
 VOLUME_MOUNT = "/workspace"
 _IMAGE_WITH_DIGEST = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
@@ -462,6 +472,7 @@ def pod_body(
     stop_at: str,
     env: Mapping[str, str],
     start_command: str,
+    cpu: tuple[str, int] | None = None,
 ) -> str:
     """The ``POST /v2/pods`` body. It always has a ``stopAt`` (RunPod stops the pod then, whatever the pod is
     doing) and never restarts the container: the supervisor inside the pod owns restarts."""
@@ -475,10 +486,15 @@ def pod_body(
         raise BudgetError(f"stop_at has no timezone: {stop_at!r}")
     if machine not in ("gpu", "cpu"):
         raise BudgetError(f"machine must be gpu or cpu, got {machine!r}")
+    if cpu is not None and machine != "cpu":
+        raise BudgetError(f"a cpu choice is only for cpu pods, got {cpu!r} for a {machine} pod")
+    cpu_id, cpu_vcpus = (CPU_ID, CPU_VCPUS) if cpu is None else cpu
+    if (cpu_id, cpu_vcpus) not in CPU_OPTIONS:
+        raise BudgetError(f"cpu choice {cpu_id}:{cpu_vcpus} is not in CPU_OPTIONS")
     compute: dict[str, Any] = (
         {"gpu": {"id": GPU_ID, "count": 1, "minCudaVersion": MIN_CUDA_VERSION}}
         if machine == "gpu"
-        else {"cpu": {"id": CPU_ID, "vcpuCount": CPU_VCPUS}}
+        else {"cpu": {"id": cpu_id, "vcpuCount": cpu_vcpus}}
     )
     body: dict[str, Any] = {
         "name": name,
@@ -716,6 +732,8 @@ def _build_parser() -> argparse.ArgumentParser:
     for flag in ("name", "image", "machine", "volume-id", "data-center", "stop-at", "start-command"):
         body.add_argument(f"--{flag}", required=True)
     body.add_argument("--env", action="append", default=[], help="NAME=value, repeatable")
+    body.add_argument("--cpu", help="ID:VCPUS from CPU_OPTIONS, for a cpu pod (default the first)")
+    sub.add_parser("cpu-options", help="the CPU fallback list, one ID:VCPUS per line")
     field = sub.add_parser("json-field")
     field.add_argument("path", help="dotted path into the JSON on standard input")
     secret = sub.add_parser("secret-body")
@@ -877,8 +895,20 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
             stop_at=args.stop_at,
             env=env,
             start_command=args.start_command,
+            cpu=_cpu_choice(args.cpu),
         )
+    if command == "cpu-options":
+        return "\n".join(f"{flavor}:{vcpus}" for flavor, vcpus in CPU_OPTIONS)
     raise BudgetError(f"unknown command {command}")
+
+
+def _cpu_choice(text: str | None) -> tuple[str, int] | None:
+    if text is None:
+        return None
+    flavor, _, vcpus = text.partition(":")
+    if not vcpus.isdigit():
+        raise BudgetError(f"--cpu must be ID:VCPUS, got {text!r}")
+    return flavor, int(vcpus)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
