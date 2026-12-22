@@ -270,7 +270,22 @@ def pytest_configure(config: pytest.Config) -> None:
     # A cold first `import torch` took 17 s here. Import it now so that cost is not charged to
     # the first test's setup, which the 2 s budget below would fail.
     if importlib.util.find_spec("torch") is not None:
-        importlib.import_module("torch")
+        torch = importlib.import_module("torch")
+        # The first torch.use_deterministic_algorithms call in a process is slow (0.39 s on an M-series Mac, about
+        # 5 s per xdist worker on GitHub's Linux runners), and _torch_determinism makes it in the first test's
+        # setup. Pay it here by setting the mode to its current value, which changes nothing.
+        torch.use_deterministic_algorithms(
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+    # The first parquet write in a process is slow too (0.2 s on a Mac, 2.2 s once on CI), and it landed in
+    # whichever evaluate test ran first. Write and read one empty table in memory here instead.
+    if importlib.util.find_spec("pyarrow") is not None:
+        pa = importlib.import_module("pyarrow")
+        pq = importlib.import_module("pyarrow.parquet")
+        sink = pa.BufferOutputStream()
+        pq.write_table(pa.table({"warm": pa.array([], pa.string())}), sink)
+        pq.read_table(pa.BufferReader(sink.getvalue()))
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

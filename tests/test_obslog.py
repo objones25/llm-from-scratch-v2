@@ -32,6 +32,15 @@ AUDIT = ROOT / "scripts" / "audit_observability.py"
 
 
 @pytest.fixture(autouse=True)
+def _fresh_wandb_setup():
+    """wandb.init reads the environment into a process-wide setup object the first time it runs and reuses it, so
+    a test's WANDB_MODE=offline is ignored after an earlier test in the same worker ran init without it."""
+    wandb.teardown()
+    yield
+    wandb.teardown()
+
+
+@pytest.fixture(autouse=True)
 def _reset_logging():
     """Each test gets a clean root logger; logging is global state."""
     root = logging.getLogger()  # obs: allow LOG003 -- the fixture resets root on purpose
