@@ -270,7 +270,18 @@ def pytest_configure(config: pytest.Config) -> None:
     # A cold first `import torch` took 17 s here. Import it now so that cost is not charged to
     # the first test's setup, which the 2 s budget below would fail.
     if importlib.util.find_spec("torch") is not None:
-        importlib.import_module("torch")
+        torch = importlib.import_module("torch")
+        # The first torch.use_deterministic_algorithms call in a process is slow (0.39 s on an M-series Mac, about
+        # 5 s per xdist worker on GitHub's Linux runners), and _torch_determinism makes it in the first test's
+        # setup. Pay it here by setting the mode to its current value, which changes nothing.
+        torch.use_deterministic_algorithms(
+            torch.are_deterministic_algorithms_enabled(),
+            warn_only=torch.is_deterministic_algorithms_warn_only_enabled(),
+        )
+        # Under pytest-xdist every worker would otherwise start one torch thread per core: -n auto on 14 cores
+        # ran 196 threads on 14 cores, and timing-budget and Hypothesis-deadline failures followed at random.
+        if os.environ.get("PYTEST_XDIST_WORKER"):
+            torch.set_num_threads(1)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
