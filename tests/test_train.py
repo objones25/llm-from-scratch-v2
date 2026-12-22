@@ -37,7 +37,11 @@ from packedlm.train import (
 )
 
 END = 1
-MODEL = ModelConfig(vocab_size=32768, d_model=16, n_layers=2, n_heads=4, n_kv_heads=2, d_ff=24, rope_theta=10000.0)
+# The tests use a 512-entry tokenizer (scripts/make_tiny_tokenizer.py): training only encodes and decodes sample
+# prompts with it, and at the real 32,768 entries the output layer made each training test take seconds.
+TOKENIZER = Path(__file__).resolve().parent / "fixtures" / "tiny_tokenizer.json"
+VOCAB = 512
+MODEL = ModelConfig(vocab_size=VOCAB, d_model=16, n_layers=2, n_heads=4, n_kv_heads=2, d_ff=24, rope_theta=10000.0)
 CFG = TrainConfig(
     stage="pretrain",
     steps=6,
@@ -62,18 +66,18 @@ OPTIONS = RunOptions(
     probe_rows=1,
     old_seq_len=8,
     old_batch_size=2,
+    tokenizer_path=TOKENIZER,
 )
-TOKENIZER = Path(__file__).resolve().parents[1] / "artifacts" / "tokenizer.json"
 
 
 def _documents(count: int, length: int, seed: int) -> list[list[int]]:
     rng = np.random.default_rng(seed)
-    return [[int(t) for t in rng.integers(2, 1000, size=length)] for _ in range(count)]
+    return [[int(t) for t in rng.integers(2, VOCAB, size=length)] for _ in range(count)]
 
 
 def _build_store(directory: Path, kind: str, documents: list[list[int]], flags: list[list[bool]] | None = None) -> None:
     with ShardWriter(
-        directory, kind=kind, vocab_size=32768, end_id=END, source_revision="r", tokenizer_sha256="t"
+        directory, kind=kind, vocab_size=VOCAB, end_id=END, source_revision="r", tokenizer_sha256="t"
     ) as writer:
         for index, document in enumerate(documents):
             writer.add(document, None if flags is None else flags[index])
@@ -854,7 +858,7 @@ def test_main_refuses_an_interval_below_one(tmp_path, monkeypatch, flag, value):
 def test_main_sizes_an_sft_run_to_one_pass_over_the_data(tmp_path, monkeypatch):
     big = tmp_path / "big"
     rng = np.random.default_rng(0)
-    documents = [rng.integers(2, 1000, size=20_000).tolist() for _ in range(55)]  # 1.1M tokens: 537 windows of 2,048
+    documents = [rng.integers(2, VOCAB, size=20_000).tolist() for _ in range(55)]  # 1.1M tokens: 537 windows of 2,048
     _build_store(big, SFT, documents, [[True] * 20_000 for _ in documents])
     steps_asked: list[int] = []
 
