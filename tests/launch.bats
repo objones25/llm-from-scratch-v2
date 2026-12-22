@@ -364,6 +364,14 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
   [[ $(calls) == *"DELETE /v2/pods/pod-live"* ]]
 }
 
+@test "stop terminates a prepare pod at once, without asking for a checkpoint" {
+  printf '{"pods": [{"id": "pod-prep", "name": "packedlm-prepare", "status": "RUNNING"}], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+  run -0 /bin/bash "$LAUNCH" stop
+  [[ $(calls) != *"/exec"* ]]
+  [[ $(calls) == *"DELETE /v2/pods/pod-prep"* ]]
+  [ "$(grep -c '^GET /v2/pods$' "$FAKE_STATE/calls.log")" -eq 1 ]
+}
+
 @test "status prints spend against the cap without creating anything" {
   record_smoke
   set_billing 12.5

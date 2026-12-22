@@ -58,7 +58,7 @@ Add `--dry-run` before any command to print what it would create and its maximum
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |
 | `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, scores the pretrained weights, then scores the SFT weights and the old checkpoint as chat models. | A100 SXM, up to 2 h | $4.38 |
 | `status` | Prints the cap, committed spend, running pods, which stages are finished and the smoke throughput. | none | $0 |
-| `stop` | Asks each running pod for a checkpoint (SIGTERM to training), waits, then terminates it. | none | $0 |
+| `stop` | Asks each running training pod (smoke, pretrain, sft) for a checkpoint (SIGTERM to training), waits, then terminates it. Any other pod (prepare, evaluate) has nothing to save and is terminated at once. | none | $0 |
 | `delete-volume` | Deletes the network volume and everything on it. | none | $0 |
 
 The maximum costs above are what `--dry-run` prints with nothing yet spent (the cap, less the storage reserve,
@@ -134,7 +134,11 @@ The pod starts from a pinned public image and installs the exact commit; there i
 The tag list came from `https://hub.docker.com/v2/repositories/runpod/pytorch/tags` and the digest was confirmed
 on 2026-12-21 from the registry's `Docker-Content-Digest` header for that tag. RunPod publishes no torch 2.16 tag
 (the newest is torch 2.15.0). That does not matter, because the pod does not use the image's torch: it runs
-`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`. The environment
+`uv sync --locked`, which installs torch 2.16.0 and the CUDA 13 libraries named in `uv.lock`.
+
+Before installing, every pod times a 10 s download from PyPI (the locked torch wheel) and from Hugging Face (the pinned old weights). If either is below 10 MB/s, the pod logs the speed and deletes itself, which costs about a minute. On 2026-12-22, PyPI gave 47 KB/s in EUR-IS-1 and 91 MB/s in US-KS-2. A pod that fails this check needs another launch, or another data center (`delete-volume`, then `prepare` with a new `PACKEDLM_DATA_CENTER`).
+
+The environment
 goes on the pod's own disk (`/root/packedlm-venv`), not the network volume: the first prepare launch put it on
 the volume, and unpacking about 3 GB of wheels there ran past uv's 30 s download timeout. The pod also raises
 that timeout to 300 s and tries the install 3 times, 30 s apart, before it fails. Each pod installs afresh, which

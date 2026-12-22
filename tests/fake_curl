@@ -7,6 +7,7 @@ set -euo pipefail
 state=${FAKE_STATE:?FAKE_STATE must name the fake RunPod state folder}
 out=''
 want_code=0
+write_out=''
 fail_on_http_error=0
 while (($# > 0)); do
   case $1 in
@@ -17,7 +18,9 @@ while (($# > 0)); do
       fail_on_http_error=1
       ;;
     -w | --write-out)
-      want_code=1; shift
+      want_code=1
+      write_out=$2
+      shift
       ;;
     *) ;;
   esac
@@ -86,6 +89,14 @@ case "$method $path" in
     if [[ $code == 2* ]]; then reply=$(cat "$state/exec.json"); else reply='{"error": "not now"}'; fi
     ;;
   "POST /v2/pods/"*/action) ;;
+  "GET https://files.pythonhosted.org/"* | "GET https://huggingface.co/"*)
+    # the pod's download-speed probe; speed_<host> holds the bytes per second a test wants for that host
+    host=${path#https://}
+    host=${host%%/*}
+    speed=50000000
+    if [[ -e $state/speed_$host ]]; then speed=$(cat "$state/speed_$host"); fi
+    reply=''
+    ;;
   "DELETE /v2/pods/"* | "DELETE /v2/network-volumes/"*)
     code=204
     if [[ -e $state/delete_code ]]; then code=$(cat "$state/delete_code"); fi # the HTTP code a test wants for deletes
@@ -102,5 +113,7 @@ fi
 
 if ((fail_on_http_error && code >= 400)); then exit 22; fi
 if [[ -n $out ]]; then printf '%s' "$reply" >"$out"; else printf '%s' "$reply"; fi
-if ((want_code)); then printf '%s' "$code"; fi
+if ((want_code)); then
+  if [[ $write_out == *speed_download* ]]; then printf '%s' "$speed"; else printf '%s' "$code"; fi
+fi
 exit 0

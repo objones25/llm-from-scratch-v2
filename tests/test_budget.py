@@ -1127,3 +1127,14 @@ def test_a_cpu_choice_outside_the_fallback_list_is_refused(cpu: tuple[str, int])
 def test_a_gpu_pod_refuses_a_cpu_choice():
     with pytest.raises(budget.BudgetError, match=r"^a cpu choice is only for cpu pods"):
         _body(machine="gpu", cpu=("cpu5c", 16))
+
+
+def test_pod_name_reads_the_named_pod_from_the_list():
+    pods = '{"pods": [{"id": "a", "name": "packedlm-prepare"}, {"id": "b", "name": "packedlm-sft"}]}'
+
+    assert budget.pod_name(pods, "b") == "packedlm-sft"
+
+
+def test_pod_name_refuses_an_unknown_pod():
+    with pytest.raises(budget.BudgetError, match=r"^pod list has no single named pod c$"):
+        budget.pod_name('{"pods": [{"id": "a", "name": "x"}]}', "c")

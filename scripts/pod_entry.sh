@@ -16,6 +16,10 @@ readonly MAX_RESTARTS=3
 readonly DEADLINE_MARGIN_S=600 # before the pod's stop time: SIGTERM so training saves a checkpoint, with time to spare
 readonly UV_VERSION=0.13.7
 readonly SYNC_ATTEMPTS=3
+# A pod whose downloads are slower than this deletes itself before installing anything: from RunPod's EUR-IS-1 on
+# 2026-12-22, PyPI gave 47 KB/s (an install of about 17 hours), while US-KS-2 gave 91 MB/s.
+readonly MIN_DOWNLOAD_BYTES_PER_S=10000000
+readonly SPEED_PROBE_S=10
 readonly SYNC_RETRY_S=${PACKEDLM_SYNC_RETRY_S:-30}
 # The environment lives on the pod's own disk, not the network volume: unpacking about 3 GB of CUDA wheels onto the
 # network volume was slow enough that uv's 30 s download timeout ran out (first prepare launch, 2026-12-22). Every
@@ -132,6 +136,34 @@ supervise() {
     ((status != EXIT_NON_FINITE)) || fail "training stopped on a non-finite loss or gradient (exit $EXIT_NON_FINITE); restarting would repeat it, so the pod is deleted and the last good checkpoint is on the volume"
   done
   [[ -e $run_dir/DONE.json ]] || fail "training did not finish after $MAX_RESTARTS restarts"
+}
+
+# download_speed URL: bytes per second over a SPEED_PROBE_S download of URL (curl stops it at --max-time, exit 28)
+download_speed() {
+  local speed status=0
+  speed=$(printf 'url = "%s"\nrequest = "GET"\n' "$1" | curl --config - --silent --location --output /dev/null --max-time "$SPEED_PROBE_S" --write-out '%{speed_download}') || status=$?
+  if ((status != 0 && status != 28)); then return 1; fi
+  speed=${speed%%.*}
+  [[ $speed =~ ^[0-9]+$ ]] || return 1
+  printf '%s' "$speed"
+}
+
+# Measure the two hosts every stage downloads from: PyPI (the locked torch wheel) and Hugging Face (the pinned old
+# weights). Below the minimum the pod is deleted, which costs about a minute instead of hours of slow installs.
+check_download_speed() {
+  local torch_url url host speed mb_per_s
+  torch_url=$(grep -o 'https://files.pythonhosted.org/[^"]*/torch-[0-9.]*-cp313-cp313-manylinux[^"]*x86_64[^"]*\.whl' "$repo_root/uv.lock" | sed -n 1p)
+  [[ -n $torch_url ]] || fail "uv.lock names no torch wheel for this pod to time its download"
+  for url in "$torch_url" "https://huggingface.co/$OLD_WEIGHTS_REPO/resolve/$OLD_WEIGHTS_REVISION/model.safetensors"; do
+    host=${url#https://}
+    host=${host%%/*}
+    speed=$(download_speed "$url") || fail "could not download from $host to measure its speed"
+    mb_per_s=$(awk -v bytes="$speed" 'BEGIN { printf "%.1f", bytes / 1e6 }')
+    if ((speed < MIN_DOWNLOAD_BYTES_PER_S)); then
+      fail "$host downloads at $mb_per_s MB/s, below the $((MIN_DOWNLOAD_BYTES_PER_S / 1000000)) MB/s minimum; this pod's network is too slow, so it is deleted. Launch again, or move to another data center"
+    fi
+    log "download speed: $host $mb_per_s MB/s"
+  done
 }
 
 install_project() {
@@ -306,6 +338,7 @@ main() {
     delete_self
     exit 0
   fi
+  check_download_speed
   install_project
   case $stage in
     prepare) stage_prepare ;;

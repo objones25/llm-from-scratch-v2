@@ -225,6 +225,18 @@ def live_pod_ids(text: str, name_prefix: str) -> list[str]:
     ]
 
 
+def pod_name(text: str, pod_id: str) -> str:
+    """The name of the pod ``pod_id`` in a ``GET /v2/pods`` answer."""
+    body = _load(text, "pod list")
+    pods = _as_list(body.get("pods"))
+    if pods is None:
+        raise BudgetError("pod list has no 'pods' array")
+    names = [p.get("name") for p in map(_as_dict, pods) if p is not None and p.get("id") == pod_id]
+    if len(names) != 1 or not isinstance(names[0], str):
+        raise BudgetError(f"pod list has no single named pod {pod_id}")
+    return names[0]
+
+
 def find_volume(text: str, name: str) -> tuple[str, str] | None:
     """``(id, dataCenter)`` of the network volume called ``name``, or ``None``."""
     body = _load(text, "volume list")
@@ -709,6 +721,7 @@ def _build_parser() -> argparse.ArgumentParser:
     add("committed", "launches", "pod-billing", "volume-billing", "now", "lag-hours", "billing-since")
     add("allowed", "cap", "committed", "price", "limit-hours")
     add("live-pods", "pods", "prefix")
+    add("pod-name", "pods", "id")
     add("find-volume", "volumes", "name")
     add("reconcile", "launches", "pods")
     add("adopt", "launches", "pods", "prefix")
@@ -813,6 +826,8 @@ def _run(args: argparse.Namespace) -> str:  # nsp: ignore NSP001 dispatch on the
         return f"{hours:.4f} {cost:.2f} {round(hours * 3600)}"
     if command == "live-pods":
         return "\n".join(live_pod_ids(_text(args.pods), args.prefix))
+    if command == "pod-name":
+        return pod_name(_text(args.pods), args.id)
     if command == "find-volume":
         found = find_volume(_text(args.volumes), args.name)
         return "" if found is None else f"{found[0]} {found[1]}"

@@ -554,7 +554,22 @@ cmd_stop() {
     log "no pod is running"
     return 0
   }
+  local name
   for id in $ids; do
+    name=$(py pod-name --pods "$tmpdir/pods.json" --id "$id")
+    # Only training saves a checkpoint on request; any other pod has nothing to save, so it is terminated at once.
+    case $name in
+      "${POD_PREFIX}smoke" | "${POD_PREFIX}pretrain" | "${POD_PREFIX}sft") ;;
+      *)
+        if ((dry_run)); then
+          printf 'would terminate pod %s (%s)\n' "$id" "$name"
+          continue
+        fi
+        log "terminating pod $id ($name has no checkpoint to save)"
+        delete_pod "$id"
+        continue
+        ;;
+    esac
     if ((dry_run)); then
       printf 'would ask pod %s for a checkpoint, then terminate it\n' "$id"
       continue

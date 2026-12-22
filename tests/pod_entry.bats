@@ -443,3 +443,28 @@ pretrain_checkpoints() { # three checkpoints, the newest named by latest.json wi
   [[ $output != *"does not match"* ]]
   [ ! -e "$FAKE_STATE/prepare_calls.log" ]
 }
+
+@test "every stage checks download speed first, on PyPI and Hugging Face" {
+  pod_entry prepare
+  [ "$status" -eq 0 ]
+  [[ $(cat "$FAKE_STATE/urls.log") == *"GET https://files.pythonhosted.org/"*"torch-2.16.0-cp313-cp313-manylinux_2_28_x86_64.whl"* ]]
+  [[ $(cat "$FAKE_STATE/urls.log") == *"GET https://huggingface.co/objones25/llm-from-scratch-479m-v1/resolve/"* ]]
+  [[ $output == *"download speed: files.pythonhosted.org 50.0 MB/s"* ]]
+}
+
+@test "a pod with slow PyPI downloads deletes itself before installing anything" {
+  printf '47000' >"$FAKE_STATE/speed_files.pythonhosted.org"
+  pod_entry prepare
+  [ "$status" -eq 1 ]
+  [[ $output == *"files.pythonhosted.org downloads at 0.0 MB/s, below the 10 MB/s minimum"* ]]
+  [ ! -e "$FAKE_STATE/sync_env.log" ]
+  [[ $(cat "$FAKE_STATE/calls.log") == *"DELETE /v2/pods/pod-x"* ]]
+}
+
+@test "a pod with slow Hugging Face downloads deletes itself before installing anything" {
+  printf '2000000' >"$FAKE_STATE/speed_huggingface.co"
+  pod_entry smoke
+  [ "$status" -eq 1 ]
+  [[ $output == *"huggingface.co downloads at 2.0 MB/s, below the 10 MB/s minimum"* ]]
+  [ ! -e "$FAKE_STATE/sync_env.log" ]
+}
