@@ -32,3 +32,6 @@ checkpoints/
 
 # Launcher record: pod ids and costs, local to this machine
 .launches.jsonl
+
+# Health-report downloads and built data (scripts/health_report.py)
+.health_report/

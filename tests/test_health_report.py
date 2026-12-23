@@ -1,0 +1,316 @@
+"""Tests for scripts/health_report.py on small synthetic runs: no W&B, no network."""
+
+import importlib.util
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+_PATH = Path(__file__).resolve().parents[1] / "scripts" / "health_report.py"
+_spec = importlib.util.spec_from_file_location("health_report", _PATH)
+assert _spec is not None
+assert _spec.loader is not None
+hr = importlib.util.module_from_spec(_spec)
+sys.modules["health_report"] = hr
+_spec.loader.exec_module(hr)
+
+STEPS = 3000
+VAL_EVERY = 500
+HEALTH_EVERY = 100
+N_BLOCKS = 2
+CONFIG = {
+    "dollars_per_hour": 4.0,
+    "throughput_baseline": 100_000.0,
+    "model": {"d_ff": 3840, "d_model": 1440, "n_heads": 20, "n_kv_heads": 4, "n_layers": 20, "vocab_size": 32768},
+    "train": {
+        "steps": STEPS,
+        "micro_batches": 8,
+        "rows_per_micro_batch": 32,
+        "seq_len": 2048,
+        "warmup_steps": 200,
+        "grad_clip_norm": 1.0,
+    },
+}
+GPU = "NVIDIA H100 80GB HBM3"
+
+
+def _val_curve(steps: np.ndarray, offset: float) -> np.ndarray:
+    return 2.5 + offset + 2.0 / np.sqrt(steps / 100.0)
+
+
+def _new_history(*, stall_s: float = 60.0) -> pd.DataFrame:
+    steps = np.arange(1, STEPS + 1)
+    step_s = np.full(STEPS, 4.6)
+    step_s[np.flatnonzero(steps % HEALTH_EVERY == 1)[1:]] += stall_s  # the gap shows on the step after a checkpoint
+    lr = 3e-4 * (0.1 + 0.9 * (1 - steps / STEPS))
+    rng = np.random.default_rng(0)
+    train = pd.DataFrame(
+        {
+            "step": steps.astype(float),
+            "_runtime": np.cumsum(step_s),
+            "_timestamp": 1.8e9 + np.cumsum(step_s),
+            "train/loss": 3.0 - 0.1 * steps / STEPS + rng.normal(0, 0.01, STEPS),
+            "train/grad_norm": 0.2 + rng.normal(0, 0.002, STEPS),
+            "train/lr": lr,
+            "train/tokens_per_s": np.full(STEPS, 110_000.0),
+            "train/step_time_s": step_s,
+            "train/data_wait_s": np.zeros(STEPS),
+            "train/gpu_peak_mem_gb": np.full(STEPS, 70.0),
+            "train/real_token_share": np.ones(STEPS),
+            "train/spend_usd": np.cumsum(step_s) / 3600 * 4.0,
+        }
+    )
+    val_steps = np.arange(VAL_EVERY, STEPS + 1, VAL_EVERY)
+    val = pd.DataFrame(
+        {
+            "step": val_steps.astype(float),
+            "_runtime": train.set_index("step").loc[val_steps.astype(float), "_runtime"].to_numpy(),
+            "_timestamp": 1.8e9,
+            "val/packed_loss": _val_curve(val_steps, 0.0),
+            "val/old_protocol_loss": _val_curve(val_steps, -0.05),
+        }
+    )
+    probe_steps = np.arange(HEALTH_EVERY, STEPS + 1, HEALTH_EVERY)
+    health: dict[str, np.ndarray] = {"step": probe_steps.astype(float)}
+    for b in range(N_BLOCKS):
+        for m in hr.HEALTH_METRICS:
+            health[f"health/block_{b:02d}/{m}"] = np.full(len(probe_steps), 1.0 + b)
+        health[f"health/block_{b:02d}/update_to_weight"] = 1e-3 * (1 - probe_steps / STEPS) + 1e-5
+        health[f"health/block_{b:02d}/inactive_gate_share"] = np.zeros(len(probe_steps))
+    health["health/final_norm_output"] = np.linspace(40, 50, len(probe_steps))
+    health["alert/attention_logit"] = np.zeros(len(probe_steps))
+    h = pd.DataFrame(health)
+    h["_runtime"] = 0.0
+    h["_timestamp"] = 1.8e9
+    return pd.concat([train, val, h], ignore_index=True)
+
+
+def _old_segments() -> list[pd.DataFrame]:
+    steps = np.arange(0, STEPS)
+    full = pd.DataFrame(
+        {
+            "_step": steps,
+            "_runtime": np.cumsum(np.full(STEPS, 4.3)),
+            "loss": 3.1 - 0.1 * steps / STEPS,
+            "grad_norm": np.full(STEPS, 0.25),
+            "lr": 3e-4 * (0.1 + 0.9 * (1 - steps / STEPS)),
+            "val_loss": np.nan,
+        }
+    )
+    val_steps = np.arange(VAL_EVERY, STEPS + 1, VAL_EVERY)
+    val = pd.DataFrame({"_step": val_steps, "_runtime": 0.0, "val_loss": _val_curve(val_steps, 0.04)})
+    a = pd.concat([full[full["_step"] < 1700], val[val["_step"] < 1500]], ignore_index=True)
+    # The resumed segment repeats steps 1500-1699, as the real old run repeated 13,750-13,897.
+    b = full[full["_step"] >= 1500].copy()
+    b["_runtime"] = np.cumsum(np.full(len(b), 4.3))
+    b = pd.concat([b, val[val["_step"] >= 1500]], ignore_index=True)
+    return [a, b]
+
+
+def _system() -> pd.DataFrame:
+    n = 200
+    return pd.DataFrame(
+        {
+            "_runtime": np.arange(n) * 15.0,
+            "_timestamp": 1.8e9 + np.arange(n) * 15.0,
+            "system.gpu.0.gpu": np.full(n, 100.0),
+            "system.gpu.0.temp": np.full(n, 64.0),
+            "system.gpu.0.powerWatts": np.full(n, 690.0),
+            "system.gpu.0.enforcedPowerLimitWatts": np.full(n, 700.0),
+            "system.gpu.0.smClock": np.full(n, 1665.0),
+            "system.gpu.0.correctedMemoryErrors": np.zeros(n),
+            "system.gpu.0.uncorrectedMemoryErrors": np.zeros(n),
+            "system.proc.memory.oomKills": np.zeros(n),
+            "system.proc.memory.rssMB": np.linspace(2000, 20000, n),
+            "system.memory_percent": np.full(n, 15.0),
+        }
+    )
+
+
+@pytest.fixture(scope="module")
+def runs() -> "hr.Runs":
+    return hr.Runs(
+        new_history=_new_history(),
+        new_system=_system(),
+        new_config=CONFIG,
+        new_gpu=GPU,
+        old_segments=_old_segments(),
+        old_gpu=GPU,
+    )
+
+
+@pytest.fixture(scope="module")
+def built(runs: "hr.Runs") -> dict[str, list[dict[str, object]]]:
+    return hr.build(runs)
+
+
+# ---------------------------------------------------------------- building blocks
+
+
+def test_non_embedding_parameters_match_the_old_checkpoint() -> None:
+    # docs/old-model.md: 478,553,760 parameters counted once, minus the 32768 x 1440 tied embedding.
+    assert hr.non_embedding_parameters(CONFIG["model"]) == 478_553_760 - 32768 * 1440
+
+
+def test_stalls_finds_gaps_over_three_median_steps_and_marks_validation() -> None:
+    runtime = pd.Series(np.cumsum([4.0] * 10 + [50.0] + [4.0] * 9), index=np.arange(1, 21))
+    found = hr.stalls(runtime, val_every=10)
+    assert list(found["step"]) == [10]
+    assert found["gap_s"].iloc[0] == pytest.approx(50.0)
+    assert bool(found["with_validation"].iloc[0])
+
+
+def test_cross_step_interpolates_between_validation_points() -> None:
+    curve = pd.Series([3.0, 2.0, 1.0], index=[0, 100, 200])
+    assert hr.cross_step(curve, 1.5) == pytest.approx(150.0)
+    assert hr.cross_step(curve, 0.5) is None
+
+
+def test_forecast_is_exact_when_the_new_curve_is_the_old_shifted() -> None:
+    steps = np.arange(500, 5001, 500)
+    old = pd.Series(_val_curve(steps, 0.0), index=steps)
+    new = old - 0.1
+    predicted, ratio = hr.forecast(new, old, at=3500, horizon=1500)
+    assert ratio == pytest.approx(1.0)
+    assert predicted == pytest.approx(new[5000])
+
+
+def test_forecast_refuses_a_horizon_it_cannot_see() -> None:
+    steps = np.arange(500, 3001, 500)
+    curve = pd.Series(_val_curve(steps, 0.0), index=steps)
+    with pytest.raises(ValueError, match="needs the old run at step"):
+        hr.forecast(curve, curve, at=2500, horizon=1000)
+
+
+def test_loss_spikes_are_found_and_smooth_loss_has_none() -> None:
+    rng = np.random.default_rng(1)
+    smooth = pd.Series(3.0 + rng.normal(0, 0.01, 1000), index=np.arange(1000))
+    assert hr.loss_spikes(smooth) == []
+    spiked = smooth.copy()
+    spiked[600] += 1.0
+    assert hr.loss_spikes(spiked) == [600]
+
+
+def test_scan_flags_a_jump_and_calls_an_lr_drift_expected() -> None:
+    idx = np.arange(2000, 4000, 100)
+    lr = pd.Series(np.linspace(3e-4, 3e-5, len(idx)), index=idx)
+    flat = pd.Series(np.full(len(idx), 1.0) + np.random.default_rng(2).normal(0, 1e-3, len(idx)), index=idx)
+    jumped = flat.copy()
+    jumped.iloc[10:] += 1.0
+    follows = pd.Series(lr.to_numpy() * 10, index=idx)
+    series = {
+        "health/block_00/grad_norm": jumped,
+        "health/block_00/update_to_weight": follows,
+        "health/block_00/residual_norm": flat,
+    }
+    families = {f["family"]: f for f in hr.scan(series, lr, warmup_end=2000)[1]}
+    assert families["grad_norm"]["jumps"] == 1
+    assert families["update_to_weight"]["verdict"].startswith("expected")
+    assert "residual_norm" not in families
+
+
+def test_scan_watches_a_norm_that_grows_against_the_schedule() -> None:
+    idx = np.arange(2000, 6000, 100)
+    lr = pd.Series(np.linspace(3e-4, 3e-5, len(idx)), index=idx)
+    # Flat, then a late climb: the LR falls throughout, so the rank correlation with it stays weak.
+    growing = pd.Series(np.r_[np.full(30, 10.0), np.linspace(10.0, 14.0, 10)], index=idx)
+    family = hr.scan({"health/block_03/w_down_output_norm": growing}, lr, warmup_end=2000)[1][0]
+    assert family["growing"] == 1
+    assert family["verdict"].startswith("watch")
+
+
+# ---------------------------------------------------------------- the whole build
+
+
+def test_build_writes_every_dataset_as_strict_json(built: dict[str, list[dict[str, object]]]) -> None:
+    assert set(built) == set(hr.DATASETS)
+    for name, rows in built.items():
+        assert rows, name
+        json.dumps(rows, allow_nan=False)
+
+
+def test_build_finds_the_checkpoint_stall_problem(built: dict[str, list[dict[str, object]]]) -> None:
+    stall = next(c for c in built["checks"] if c["check"] == "Stall every 100 steps")
+    assert stall["status"] == "problem"
+    assert built["checks"][0]["status"] == "problem"  # worst first
+
+
+def test_build_reports_no_stall_problem_without_stalls(runs: "hr.Runs") -> None:
+    quiet = hr.Runs(
+        new_history=_new_history(stall_s=0.0),
+        new_system=runs.new_system,
+        new_config=CONFIG,
+        new_gpu=GPU,
+        old_segments=runs.old_segments,
+        old_gpu=GPU,
+    )
+    stall = next(c for c in hr.build(quiet)["checks"] if c["check"] == "Stall every 100 steps")
+    assert stall["status"] == "ok"
+
+
+def test_build_joins_the_resumed_old_run_without_repeats(built: dict[str, list[dict[str, object]]]) -> None:
+    old_steps = [r["step"] for r in built["compare_val"] if r["old"] is not None]
+    assert old_steps == list(range(VAL_EVERY, STEPS + 1, VAL_EVERY))
+    old_time = next(r for r in built["efficiency"] if r["run"] == "old")
+    assert old_time["steps"] == STEPS - 2  # 0..2999 has 2999 gaps, and the join itself is not one
+
+
+def test_build_headline_compares_at_the_last_validation_step(built: dict[str, list[dict[str, object]]]) -> None:
+    head = built["headline"][0]
+    assert head["last_val_step"] == STEPS
+    assert head["difference_now"] == pytest.approx(-0.09, abs=1e-6)
+    assert head["cross_step"] is not None
+    assert head["cross_step"] < STEPS
+
+
+def test_build_refuses_an_unknown_gpu(runs: "hr.Runs") -> None:
+    odd = hr.Runs(
+        new_history=runs.new_history,
+        new_system=runs.new_system,
+        new_config=CONFIG,
+        new_gpu="Tesla T4",
+        old_segments=runs.old_segments,
+        old_gpu=GPU,
+    )
+    with pytest.raises(KeyError, match="Tesla T4"):
+        hr.build(odd)
+
+
+def test_dataset_documents_point_at_their_uploads(tmp_path: Path) -> None:
+    blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(hr.DATASETS)}
+    docs = hr.dataset_documents(blobs, updated_at="2026-12-23T20:00:00+00:00")
+    assert set(docs) == {f"datasets/{n}" for n in hr.DATASETS}
+    for name, doc in docs.items():
+        src = doc["source"]
+        assert src["url"] == blobs[name.split("/")[1]]
+        assert src["format"] == "json"
+        assert doc["fixed"] is True
+        assert doc["title"]
+
+
+def test_dataset_documents_refuse_a_missing_upload() -> None:
+    with pytest.raises(KeyError, match="checks"):
+        hr.dataset_documents({}, updated_at="2026-12-23T20:00:00+00:00")
+
+
+def test_rounding_keeps_json_strict() -> None:
+    assert hr.sig(math.nan) is None
+    assert hr.sig(1.234567, 3) == 1.23
+
+
+def test_thinning_keeps_the_biggest_jump() -> None:
+    sr = pd.Series(np.ones(1000), index=np.arange(1000))
+    sr[537] = 5.0
+    kept = hr.thin(sr, points=60)
+    assert 537 in kept.index
+    assert 536 in kept.index
+    assert len(kept) <= 63
+
+
+def test_scan_includes_the_final_norm(built: dict[str, list[dict[str, object]]]) -> None:
+    # 2 blocks x 11 metrics + inactive_gate_share, plus final_norm_output and the 6 train series
+    assert built["headline"][0]["scanned"] == N_BLOCKS * (len(hr.HEALTH_METRICS) + 1) + 1 + len(hr.SCANNED_TRAIN)
