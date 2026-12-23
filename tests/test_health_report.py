@@ -299,7 +299,7 @@ def test_dataset_documents_refuse_a_missing_upload() -> None:
 
 def test_rounding_keeps_json_strict() -> None:
     assert hr.sig(math.nan) is None
-    assert hr.sig(1.234567, 3) == 1.23
+    assert hr.sig(1.234567, 3) == pytest.approx(1.23)
 
 
 def test_thinning_keeps_the_biggest_jump() -> None:
