@@ -1,0 +1,926 @@
+<meta name="dash-one-writer">
+<meta name="dash-form" content="dashboard">
+<style>
+.th-page { display: flex; flex-direction: column; gap: var(--cds-gap-xl); font-family: var(--font-anthropic-sans); }
+.th-title { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); margin: 0; }
+.th-sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); margin: var(--cds-gap-xs) 0 0; }
+.th-lede { font-size: var(--cds-font-size-body); margin: var(--cds-gap-sm) 0 0; max-width: 78ch; line-height: 1.55; }
+.th-lede b { font-variant-numeric: tabular-nums; }
+.th-nav { display: flex; flex-wrap: wrap; gap: var(--cds-gap-sm) var(--cds-gap-md); font-size: var(--cds-font-size-caption); position: sticky; top: 0; z-index: 3; background: var(--color-bg); padding: var(--cds-pad-sm) 0; border-bottom: 1px solid var(--color-border-line); }
+.th-nav a { color: var(--color-fg-muted); text-decoration: none; }
+.th-nav a:hover, .th-nav a:focus-visible { color: var(--color-fg); text-decoration: underline; }
+.th-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--cds-gap-md); }
+.th-card { background: var(--color-panel); border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-lg); min-width: 0; }
+.th-card h3 { margin: 0 0 var(--cds-gap-xs); font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); }
+.th-note { margin: 0 0 var(--cds-gap-sm); color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); max-width: 80ch; }
+.th-tile-label { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.th-tile-value { font-family: var(--font-anthropic-serif); font-weight: 400; font-size: var(--cds-font-size-title); font-variant-numeric: tabular-nums; }
+.th-tile-sub { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; }
+.th-good { color: var(--color-ok); }
+.th-bad { color: var(--color-bad); }
+.th-section h2 { font-size: var(--cds-font-size-heading); font-weight: var(--cds-font-weight-medium); margin: 0 0 var(--cds-gap-xs); }
+.th-section > .th-note { margin-bottom: var(--cds-gap-md); }
+.th-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: var(--cds-gap-md); }
+.th-grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--cds-gap-md); }
+.th-chart { position: relative; min-height: 240px; }
+.th-chart.tall { min-height: 360px; }
+.th-chart.short { min-height: 120px; }
+.th-chart svg { display: block; width: 100%; overflow: visible; }
+.th-chart .axis text { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+.th-chart .axis path, .th-chart .axis line { stroke: var(--cds-chart-axis); }
+.th-chart .grid line { stroke: var(--cds-chart-grid); }
+.th-chart .grid path { display: none; }
+.th-chart .lbl { fill: var(--cds-text-secondary); font-size: var(--cds-font-size-caption); }
+.th-tip { position: absolute; pointer-events: none; background: var(--cds-surface-popover); border: 1px solid var(--cds-border); box-shadow: var(--cds-shadow-popover); border-radius: var(--cds-radius); padding: var(--cds-pad-xs) var(--cds-pad-sm); font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; white-space: nowrap; z-index: 2; }
+.th-tip .k { color: var(--cds-text-secondary); }
+.th-legend { display: flex; flex-wrap: wrap; gap: var(--cds-gap-md); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); margin: 0 0 var(--cds-gap-xs); }
+.th-legend span::before { content: ""; display: inline-block; width: 12px; height: 3px; margin-right: 6px; vertical-align: middle; background: var(--sw); }
+.th-legend span.dash::before { background: repeating-linear-gradient(90deg, var(--sw) 0 4px, transparent 4px 7px); }
+.th-legend span.band::before { height: 10px; opacity: 0.35; }
+.th-tablewrap { overflow-x: auto; }
+.th-table { width: 100%; border-collapse: collapse; font-size: var(--cds-font-size-caption); }
+.th-table th { text-align: left; color: var(--color-fg-muted); font-weight: var(--cds-font-weight-medium); padding: var(--cds-pad-xs) var(--cds-pad-sm); border-bottom: 1px solid var(--color-border-line); }
+.th-table td { padding: var(--cds-pad-sm); border-bottom: 1px solid var(--color-border-line); vertical-align: top; }
+.th-table td.v, .th-table th.v { font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+.th-table td.d { color: var(--color-fg-muted); min-width: 260px; }
+.th-pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-weight: var(--cds-font-weight-medium); border: 1px solid currentColor; font-size: var(--cds-font-size-caption); white-space: nowrap; }
+.th-pill.problem { color: var(--color-bad); }
+.th-pill.watch { color: var(--color-warn); }
+.th-pill.ok { color: var(--color-ok); }
+.th-pill.muted { color: var(--color-fg-muted); }
+.th-controls { display: flex; gap: var(--cds-gap-sm); align-items: center; flex-wrap: wrap; margin-bottom: var(--cds-gap-sm); }
+.th-controls label { font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.th-seg { display: inline-flex; border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); overflow: hidden; }
+.th-seg button { font: inherit; font-size: var(--cds-font-size-caption); background: transparent; color: var(--color-fg-muted); border: 0; padding: 4px 10px; cursor: pointer; }
+.th-seg button[aria-pressed="true"] { background: var(--color-bg); color: var(--color-fg); font-weight: var(--cds-font-weight-medium); }
+.th-seg button:focus-visible { outline: 2px solid var(--color-fg); outline-offset: -2px; }
+.th-caveats { margin: 0; padding-left: 1.2em; font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); display: grid; gap: var(--cds-gap-xs); }
+.th-caveats b { color: var(--color-fg); font-weight: var(--cds-font-weight-medium); }
+.th-fam { display: flex; flex-direction: column; gap: var(--cds-gap-xs); }
+.th-fam-head { display: flex; justify-content: space-between; gap: var(--cds-gap-sm); align-items: baseline; }
+.th-fam-head h3 { margin: 0; overflow-wrap: anywhere; }
+.th-fam .th-chart svg { overflow: hidden; }
+.th-fam-stats { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; margin: 0; }
+.th-fail { color: var(--color-bad); font-size: var(--cds-font-size-caption); }
+.th-foot summary { cursor: pointer; color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); }
+.th-foot dl { font-size: var(--cds-font-size-caption); display: grid; grid-template-columns: max-content 1fr; gap: var(--cds-gap-xs) var(--cds-gap-md); }
+.th-foot dt { font-weight: var(--cds-font-weight-medium); }
+.th-foot dd { margin: 0; color: var(--color-fg-muted); }
+@media (max-width: 520px) { .th-foot dl { grid-template-columns: 1fr; } }
+@media print { .th-nav { display: none; } }
+</style>
+
+<div class="th-page">
+  <header id="overview">
+    <h1 class="th-title">Packed-data rerun: health and old vs new</h1>
+    <p class="th-sub">New run: W&amp;B objones25/llm-from-scratch-v2/4604b39f, still running. Old run: objones25/llm-training/phkm0o6l, resumed as n1n3wbq5. Same 479M model, steps, batch and schedule, both on one H100 SXM. Snapshot <span data-draw="snapshot" data-source="headline" data-field="snapshot" data-row="0" class="dash-skeleton">—</span>.</p>
+    <p class="th-lede">At step <b data-draw="h_lastval" data-source="headline" data-field="last_val_step" data-row="0" class="dash-skeleton">—</b> the new model's validation loss on the old protocol is <b data-draw="h_new" data-source="headline" data-field="new_old_protocol" data-row="0" class="dash-skeleton">—</b>, a difference of <b data-draw="h_diff" data-source="headline" data-field="difference_now" data-row="0" class="dash-skeleton">—</b> from the old run at the same step. It passed the old run's final loss of <b data-draw="h_oldfinal" data-source="headline" data-field="old_final" data-row="0" class="dash-skeleton">—</b> at step <b data-draw="h_cross" data-source="headline" data-field="cross_step" data-row="0" class="dash-skeleton">—</b>, and is forecast to finish at <b data-draw="h_fc" data-source="headline" data-field="forecast_final" data-row="0" class="dash-skeleton">—</b>.</p>
+    <p class="th-lede">Per real token the comparison looks different: when the new run had seen the old run's whole <b data-draw="h_oldtok" data-source="headline" data-field="old_total_real_tokens_b" data-row="0" class="dash-skeleton">—</b>B real tokens, its loss was <b data-draw="h_eqtok" data-source="headline" data-field="new_at_equal_tokens" data-row="0" class="dash-skeleton">—</b>. Compare it with the old run's final loss above; that view is confounded (see the notes beside the chart).</p>
+    <p class="th-lede">Health checks: <b data-draw="h_prob" data-source="summary" data-field="problems" data-row="0" class="dash-skeleton">—</b> problem, <b data-draw="h_watch" data-source="summary" data-field="watches" data-row="0" class="dash-skeleton">—</b> to watch, <b data-draw="h_ok" data-source="summary" data-field="oks" data-row="0" class="dash-skeleton">—</b> passing; the worst is <b data-draw="h_worst" data-source="checks" data-field="check" data-row="0" class="dash-skeleton">—</b>. Checkpoint and validation stalls take <b data-draw="h_stall" data-source="headline" data-field="new_stall_share" data-row="0" class="dash-skeleton">—</b> of wall time. An automatic scan of <b data-draw="h_scanned" data-source="headline" data-field="scanned" data-row="0" class="dash-skeleton">—</b> series flagged <b data-draw="h_fams" data-source="headline" data-field="families_flagged" data-row="0" class="dash-skeleton">—</b> metric families, <b data-draw="h_famwatch" data-source="headline" data-field="families_watch" data-row="0" class="dash-skeleton">—</b> of them moving in a risky direction.</p>
+  </header>
+
+  <nav class="th-nav" aria-label="Sections">
+    <a href="#versus">Old vs new</a><a href="#forecast">Forecast</a><a href="#cost">Time and cost</a><a href="#checks">Checks</a><a href="#scan">Anomaly scan</a><a href="#blocks">Per-block health</a><a href="#loss">Loss and optimizer</a><a href="#system">System</a>
+  </nav>
+
+  <div class="th-tiles" id="tiles">
+    <div class="th-card" id="tile-diff" data-embeddable>
+      <div class="th-tile-label">New minus old, same step</div>
+      <div class="th-tile-value"><span data-draw="t_diff" data-source="headline" data-field="difference_now" data-row="0" class="dash-skeleton">—</span></div>
+      <div class="th-tile-sub">old-protocol validation loss, step <span data-draw="t_diffstep" data-source="headline" data-field="last_val_step" data-row="0">—</span></div>
+    </div>
+    <div class="th-card" id="tile-forecast" data-embeddable>
+      <div class="th-tile-label">Forecast final loss, step 18,500</div>
+      <div class="th-tile-value"><span data-draw="t_fc" data-source="headline" data-field="forecast_final" data-row="0" class="dash-skeleton">—</span></div>
+      <div class="th-tile-sub"><span data-draw="t_fclo" data-source="headline" data-field="forecast_low" data-row="0">—</span> to <span data-draw="t_fchi" data-source="headline" data-field="forecast_high" data-row="0">—</span>; old run ended at <span data-draw="t_oldfinal" data-source="headline" data-field="old_final" data-row="0">—</span></div>
+    </div>
+    <div class="th-card" id="tile-cross" data-embeddable>
+      <div class="th-tile-label">Matched the old final loss at</div>
+      <div class="th-tile-value">step <span data-draw="t_cross" data-source="headline" data-field="cross_step" data-row="0" class="dash-skeleton">—</span></div>
+      <div class="th-tile-sub"><span data-draw="t_crossshare" data-source="headline" data-field="cross_share" data-row="0">—</span> of the old run's steps and compute</div>
+    </div>
+    <div class="th-card" id="tile-mfu" data-embeddable>
+      <div class="th-tile-label">Useful FLOP utilization</div>
+      <div class="th-tile-value"><span data-draw="t_mfu" data-source="headline" data-field="new_useful_mfu" data-row="0" class="dash-skeleton">—</span></div>
+      <div class="th-tile-sub">old run: <span data-draw="t_oldmfu" data-source="headline" data-field="old_useful_mfu" data-row="0">—</span>, most of its positions padding</div>
+    </div>
+    <div class="th-card" id="tile-progress" data-embeddable>
+      <div class="th-tile-label">Progress</div>
+      <div class="th-tile-value"><span data-draw="t_step" data-source="headline" data-field="step" data-row="0" class="dash-skeleton">—</span></div>
+      <div class="th-tile-sub">of <span data-draw="t_planned" data-source="headline" data-field="steps_planned" data-row="0">—</span> steps; spend <span data-draw="t_spend" data-source="summary" data-field="spend_usd" data-row="0">—</span>, about <span data-draw="t_spendproj" data-source="summary" data-field="spend_projected_usd" data-row="0">—</span> at the end</div>
+    </div>
+  </div>
+
+  <section class="th-section" id="versus">
+    <h2>Old vs new: validation loss</h2>
+    <p class="th-note">Both runs scored on the same 1,000 held-out documents with the old protocol: one document per row, cut at 2,048 tokens. The new run also logs a packed validation loss on its own kind of input.</p>
+    <div class="th-grid2">
+      <div class="th-card" id="versus-card" data-embeddable>
+        <div class="th-controls">
+          <span class="th-seg" role="group" aria-label="Horizontal axis">
+            <button type="button" data-xaxis="step" aria-pressed="true">By step (equal compute)</button>
+            <button type="button" data-xaxis="tokens" aria-pressed="false">By real tokens seen</button>
+          </span>
+        </div>
+        <div class="th-legend"><span data-sw="1">old run</span><span data-sw="0">new run, old protocol</span><span class="dash" data-sw="0">new run, packed validation</span><span class="band" data-sw="0">forecast to step 18,500</span></div>
+        <div class="th-chart tall" data-draw="versus" data-source="compare_val forecast headline"></div>
+      </div>
+      <div class="th-card" id="versus-notes" data-embeddable>
+        <h3>New minus old at each validation step</h3>
+        <p class="th-note">Below zero means the new model is better. The lead shrinks as training goes on.</p>
+        <div class="th-chart" data-draw="diff" data-source="compare_val"></div>
+        <h3 style="margin-top: var(--cds-gap-md)">What the comparison does not control</h3>
+        <ul class="th-caveats">
+          <li><b>The old protocol favors the old model.</b> It scores the first 2,048 tokens of each document with no context before them, which is exactly how the old model trained. The new model trained on packed windows that mostly start mid-document.</li>
+          <li><b>Per-token curves mix schedule position.</b> At equal real tokens the new run is early in its cosine schedule, with a high learning rate, while the old run is at the end. Loss falls sharply as the rate decays, so this view understates the new run.</li>
+          <li><b>Old real tokens are estimated</b> from the measured mean fill of 39.05% (docs/old-model.md), not counted.</li>
+          <li><b>Same documents, more of them.</b> By the design's estimate, about 73% of the new run's tokens come from files the old run also read.</li>
+          <li><b>Old run resumed once.</b> It failed at step 13,897 and restarted from step 13,750; the curve joins the two at 13,750.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="th-section" id="forecast">
+    <h2>Where it will finish</h2>
+    <p class="th-note">The old run used the same learning-rate schedule, so its curve says how much a drop shrinks from one stretch of steps to the next. The forecast takes the new run's drop over the last <span data-draw="fc_h1" data-source="headline" data-field="forecast_horizon" data-row="0">—</span> steps and scales it by the old run's ratio for the coming stretch. The band is ±2× the backtest RMSE.</p>
+    <div class="th-grid2">
+      <div class="th-card" id="backtest-card" data-embeddable>
+        <h3>Backtest: the same method run from earlier steps</h3>
+        <p class="th-note">Each bar is one forecast made from an earlier step and checked against the loss that followed. RMSE <b data-draw="bt_rmse" data-source="headline" data-field="backtest_rmse" data-row="0">—</b> over <b data-draw="bt_n" data-source="headline" data-field="backtest_n" data-row="0">—</b> forecasts; largest miss <b data-draw="bt_max" data-source="headline" data-field="backtest_max_error" data-row="0">—</b>, from the earliest start.</p>
+        <div class="th-chart" data-draw="backtest" data-source="backtest"></div>
+      </div>
+      <div class="th-card" id="ratio-card" data-embeddable>
+        <h3>How the new run's drops compare with the old run's</h3>
+        <p class="th-note">The ratio behind each backtest forecast. Below 1 means the new run gained less over that stretch than the old run did, as expected for a model that starts the stretch at a lower loss.</p>
+        <div class="th-chart" data-draw="ratio" data-source="backtest"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="th-section" id="cost">
+    <h2>Where the time and money went</h2>
+    <p class="th-note">Both runs on one H100 SXM. FLOPs count 6 per non-embedding parameter per position (attention not counted), against the 989.5 TFLOP/s dense BF16 peak.</p>
+    <div class="th-grid2">
+      <div class="th-card" id="time-card" data-embeddable>
+        <h3>Hours per 1,000 steps</h3>
+        <p class="th-note">Compute, plus gaps after steps that took over 3x the median step time, split by whether validation also ran.</p>
+        <div class="th-legend"><span data-sw="0">training steps</span><span data-sw="1">checkpoint stalls</span><span data-sw="2">validation and checkpoint</span></div>
+        <div class="th-chart short" data-draw="timebars" data-source="time_per_1000"></div>
+      </div>
+      <div class="th-card" id="steptime-card" data-embeddable>
+        <h3>Seconds per step</h3>
+        <p class="th-note">Median over 100-step bins, stalls excluded. The new code is slower per step on the same GPU type.</p>
+        <div class="th-legend"><span data-sw="1">old run</span><span data-sw="0">new run</span></div>
+        <div class="th-chart" data-draw="steptime" data-source="compare_train"></div>
+      </div>
+    </div>
+    <div class="th-card th-tablewrap" id="efficiency-card" data-embeddable style="margin-top: var(--cds-gap-md)">
+      <table class="th-table" data-source="efficiency" data-row-key="run" aria-label="Efficiency of the old and new runs">
+        <thead><tr><th data-field="run">Run</th><th class="v" data-field="step_s">Seconds per step</th><th class="v" data-field="model_tflops">Model TFLOP/s</th><th class="v" data-field="mfu">FLOP utilization</th><th class="v" data-field="real_token_share">Real-token share</th><th class="v" data-field="useful_mfu">Useful utilization</th><th class="v" data-field="real_tokens_per_s">Real tokens per second</th><th class="v" data-field="usd_per_billion_real_tokens">$ per billion real tokens</th><th class="v" data-field="stalls">Stalls</th></tr></thead>
+        <tbody data-draw="efftable"></tbody>
+      </table>
+      <p class="th-note" style="margin-top: var(--cds-gap-sm)">Dollars use the new run's $4.39/h for both; the old run's price was not recorded. The old run's real-token share is the measured mean fill, an estimate.</p>
+    </div>
+  </section>
+
+  <section class="th-section" id="checks">
+    <h2>Checks, worst first</h2>
+    <div class="th-card th-tablewrap" id="checks-card" data-embeddable>
+      <table class="th-table" data-source="checks" data-row-key="check" aria-label="Training health checks">
+        <thead><tr><th data-field="status">Status</th><th data-field="area">Area</th><th data-field="check">Check</th><th data-field="value">Value</th><th data-field="rule">Passes when</th><th data-field="detail">What it means</th></tr></thead>
+        <tbody data-draw="checks"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="th-section" id="scan">
+    <h2>Anomaly scan of every logged series</h2>
+    <p class="th-note">Every train/* and per-block health series after step 2,000 is tested for sudden jumps and for steady drift over the last quarter of training. Flags are grouped by metric, with one line per block (dark is block 0, light is block 19). A drift counts as risky only when it goes in the dangerous direction, such as norms growing or entropy falling, and the learning-rate schedule doesn't explain it.</p>
+    <div class="th-grid3" data-draw="families" data-source="anomalies anomaly_series"></div>
+  </section>
+
+  <section class="th-section" id="blocks">
+    <h2>Per-block health</h2>
+    <div class="th-card" id="heatmap-card" data-embeddable>
+      <div class="th-controls">
+        <label for="th-metric">Metric</label>
+        <select id="th-metric" class="dash-select" aria-label="Health metric">
+          <option value="residual_norm">Residual norm</option>
+          <option value="input_output_cosine">Input-output cosine</option>
+          <option value="attention_entropy">Attention entropy (nats)</option>
+          <option value="max_attention_logit">Largest attention logit</option>
+          <option value="q_proj_output_norm">Query projection output</option>
+          <option value="k_proj_output_norm">Key projection output</option>
+          <option value="v_proj_output_norm">Value projection output</option>
+          <option value="out_proj_output_norm">Attention output projection</option>
+          <option value="w_down_output_norm">MLP down projection output</option>
+          <option value="grad_norm">Gradient norm</option>
+          <option value="update_to_weight">Update-to-weight ratio</option>
+          <option value="inactive_gate_share">Inactive gate share</option>
+        </select>
+        <label><input type="checkbox" id="th-rownorm"> color each block on its own range</label>
+      </div>
+      <p class="th-note">Rows are the 20 blocks, columns the health probes every 100 steps. Norms use a log color scale. The metric picked here also drives the depth profile below.</p>
+      <div class="th-chart tall" data-draw="heatmap" data-source="health"></div>
+    </div>
+    <div class="th-grid2" style="margin-top: var(--cds-gap-md)">
+      <div class="th-card" id="profile-card" data-embeddable>
+        <h3>Depth profile at five points in training</h3>
+        <p class="th-note">The selected metric across blocks. Lighter lines are later steps.</p>
+        <div class="th-legend" data-draw="profilelegend" data-source="depth_profile"></div>
+        <div class="th-chart" data-draw="profile" data-source="depth_profile"></div>
+      </div>
+      <div class="th-card" id="finalnorm-card" data-embeddable>
+        <h3>Final RMSNorm output size</h3>
+        <p class="th-note">Mean token norm after the last norm, before the output layer. Still rising, so logits keep sharpening.</p>
+        <div class="th-chart" data-draw="finalnorm" data-source="final_norm"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="th-section" id="loss">
+    <h2>Loss and optimizer</h2>
+    <div class="th-grid2">
+      <div class="th-card" id="loss-card" data-embeddable>
+        <h3>New run: train and validation loss</h3>
+        <p class="th-note">Log scale. Train is averaged over 25-step bins.</p>
+        <div class="th-legend"><span style="--sw: var(--cds-chart-muted)">train</span><span data-sw="0">validation, packed</span><span class="dash" data-sw="1">validation, old protocol</span></div>
+        <div class="th-chart" data-draw="loss" data-source="train val"></div>
+      </div>
+      <div class="th-card" id="grad-card" data-embeddable>
+        <h3>Gradient norm before clipping, old vs new</h3>
+        <p class="th-note">Log scale, 100-step bin means. The dashed line is the clip threshold of 1.0.</p>
+        <div class="th-legend"><span data-sw="1">old run</span><span data-sw="0">new run</span></div>
+        <div class="th-chart" data-draw="grad" data-source="compare_train"></div>
+      </div>
+      <div class="th-card" id="gap-card" data-embeddable>
+        <h3>New run: validation minus train loss</h3>
+        <p class="th-note">Packed validation loss minus the mean train loss over the 100 steps before it. A rising gap would mean overfitting.</p>
+        <div class="th-chart" data-draw="gap" data-source="val"></div>
+      </div>
+      <div class="th-card" id="lr-card" data-embeddable>
+        <h3>Learning rate</h3>
+        <p class="th-note">200 warmup steps, then cosine decay from 3e-4 to 3e-5, the same in both runs.</p>
+        <div class="th-chart" data-draw="lr" data-source="train"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="th-section" id="system">
+    <h2>System</h2>
+    <div class="th-grid2">
+      <div class="th-card" id="stalls-card" data-embeddable>
+        <h3>Stalls after checkpoint steps</h3>
+        <p class="th-note">Wall-clock gap after each step that took over 3x the median. Second-color bars also ran validation.</p>
+        <div class="th-chart" data-draw="stalls" data-source="stalls"></div>
+      </div>
+      <div class="th-card" id="tps-card" data-embeddable>
+        <h3>Throughput</h3>
+        <p class="th-note">Tokens per second, bin median. The dashed line is the 104.9k smoke-run baseline; the alert fires below 70% of it.</p>
+        <div class="th-chart" data-draw="tps" data-source="train"></div>
+      </div>
+      <div class="th-card" id="gpu-card" data-embeddable>
+        <h3>GPU utilization and power</h3>
+        <p class="th-note">5-minute means. Dips line up with checkpoint stalls.</p>
+        <div class="th-legend"><span data-sw="0">utilization %</span><span data-sw="1">power, % of 700 W</span></div>
+        <div class="th-chart" data-draw="gpu" data-source="system"></div>
+      </div>
+      <div class="th-card" id="mem-card" data-embeddable>
+        <h3>Process memory and host memory</h3>
+        <p class="th-note">Process resident memory climbs while host memory in use stays flat, which fits memory-mapped data being paged in.</p>
+        <div class="th-legend"><span data-sw="0">process RSS, GB</span><span data-sw="1">host memory used, %</span></div>
+        <div class="th-chart" data-draw="mem" data-source="system"></div>
+      </div>
+    </div>
+  </section>
+
+  <details class="th-foot" id="definitions">
+    <summary>What the health metrics measure</summary>
+    <dl>
+      <dt>Residual norm</dt><dd>Mean size of each token's vector after the block. Steady growth with depth is normal; runaway growth over time is not.</dd>
+      <dt>Input-output cosine</dt><dd>How similar a token's vector is before and after the block. Near 1 means the block changes little.</dd>
+      <dt>Attention entropy</dt><dd>How spread out attention is, in nats. Near 0 means every head looks at one token (collapse).</dd>
+      <dt>Largest attention logit</dt><dd>Largest query-key score. Very large values saturate softmax and often come before loss spikes.</dd>
+      <dt>Projection outputs</dt><dd>Mean output size of the query, key, value, attention output and MLP down projections. More than 2x growth that keeps going is an early divergence sign.</dd>
+      <dt>Update-to-weight ratio</dt><dd>Size of one optimizer step relative to the weights. Around 1e-3 is typical; far above means steps are too big.</dd>
+      <dt>Inactive gate share</dt><dd>Share of SwiGLU units whose output stays under 1e-3 on every probe token (dead units).</dd>
+      <dt>FLOP utilization</dt><dd>Model FLOPs per second divided by the GPU's peak. Useful utilization counts only real tokens, not padding.</dd>
+    </dl>
+  </details>
+</div>
+
+<script>
+(function () {
+  const fmt = { int: d3.format(","), loss: d3.format(".4f"), usd: d3.format("$,.2f"), pct: d3.format(".1%"), pct0: d3.format(".0%") };
+  window.th = { fmt };
+  document.querySelectorAll("[data-sw]").forEach((el) => el.style.setProperty("--sw", dash.colors[+el.dataset.sw]));
+
+  function sizeOf(el) {
+    const h = el.classList.contains("tall") ? 360 : el.classList.contains("short") ? 120 : 240;
+    return { w: Math.max(240, el.clientWidth || 300), h };
+  }
+  function failText(el, status) {
+    el.replaceChildren();
+    if (status === "error") {
+      const p = document.createElement("p");
+      p.className = "th-fail";
+      p.textContent = "This chart's data failed to load.";
+      el.append(p);
+    } else {
+      el.textContent = "—";
+    }
+  }
+  function tipFor(el) {
+    const tip = document.createElement("div");
+    tip.className = "th-tip";
+    tip.hidden = true;
+    el.append(tip);
+    return {
+      show(px, py, lines) {
+        tip.replaceChildren(...lines.map(([k, v]) => {
+          const row = document.createElement("div");
+          const a = document.createElement("span"); a.className = "k"; a.textContent = k + " ";
+          const b = document.createElement("span"); b.textContent = v;
+          row.append(a, b);
+          return row;
+        }));
+        tip.hidden = false;
+        const w = el.clientWidth, tw = tip.offsetWidth;
+        tip.style.left = Math.min(Math.max(0, px + 12), w - tw) + "px";
+        tip.style.top = Math.max(0, py - 10) + "px";
+      },
+      hide() { tip.hidden = true; },
+    };
+  }
+
+  // opt.series: [{rows, x, y, color, dash, width, label, fmt, dots}]; opt.bands: [{rows, x, lo, hi, color}];
+  // opt.refs: [{y, label}]; opt.vmarks: [{x, label}]
+  function lineChart(el, opt) {
+    const { w, h } = sizeOf(el);
+    el.replaceChildren();
+    const ok = (s, r) => r[s.y] != null && r[s.x] != null && (!opt.ylog || r[s.y] > 0) && (!opt.xlog || r[s.x] > 0);
+    const all = opt.series.flatMap((s) => s.rows.filter((r) => ok(s, r)).map((r) => [r[s.x], r[s.y]]));
+    (opt.bands || []).forEach((b) => b.rows.forEach((r) => { if (r[b.lo] != null) all.push([r[b.x], r[b.lo]], [r[b.x], r[b.hi]]); }));
+    if (!all.length) { el.textContent = "No data."; return; }
+    const yExt = d3.extent(all, (d) => d[1]);
+    (opt.refs || []).forEach((r) => { yExt[0] = Math.min(yExt[0], r.y); yExt[1] = Math.max(yExt[1], r.y); });
+    const y = (opt.ylog ? d3.scaleLog() : d3.scaleLinear()).domain(opt.ydomain || yExt).range([h - 26, 8]);
+    if (!opt.ylog && !opt.ydomain) y.nice();
+    const yFmt = opt.yfmt || (opt.ylog ? d3.format(".3~g") : d3.format("~s"));
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", opt.label);
+    const probe = svg.append("g").attr("class", "axis").call(d3.axisLeft(y).ticks(5, yFmt));
+    const left = Math.ceil(probe.node().getBBox().width) + 6;
+    probe.remove();
+    const right = 10;
+    const xExt = opt.xdomain || d3.extent(all, (d) => d[0]);
+    const x = (opt.xlog ? d3.scaleLog() : d3.scaleLinear()).domain(xExt).range([left, w - right]);
+    const xt = Math.max(2, Math.floor((w - left) / 80));
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - right)).tickFormat(""));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - 26})`).call(d3.axisBottom(x).ticks(xt, opt.xfmt || "~s"));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5, yFmt));
+    (opt.bands || []).forEach((b) => {
+      const pts = b.rows.filter((r) => r[b.lo] != null);
+      svg.append("path").datum(pts).style("fill", b.color).attr("opacity", 0.18)
+        .attr("d", d3.area().x((r) => x(r[b.x])).y0((r) => y(r[b.lo])).y1((r) => y(r[b.hi])));
+    });
+    (opt.refs || []).forEach((r) => {
+      svg.append("line").attr("x1", left).attr("x2", w - right).attr("y1", y(r.y)).attr("y2", y(r.y))
+        .style("stroke", "var(--cds-chart-reference)").attr("stroke-dasharray", "4 3");
+      if (r.label) svg.append("text").attr("class", "lbl").attr("x", w - right).attr("y", y(r.y) - 4).attr("text-anchor", "end").text(r.label);
+    });
+    (opt.vmarks || []).forEach((m) => {
+      if (m.x == null || m.x < x.domain()[0] || m.x > x.domain()[1]) return;
+      svg.append("line").attr("x1", x(m.x)).attr("x2", x(m.x)).attr("y1", 8).attr("y2", h - 26)
+        .style("stroke", "var(--cds-chart-reference)").attr("stroke-dasharray", "2 3");
+      const t = svg.append("text").attr("class", "lbl").attr("y", 18).text(m.label);
+      const tw = t.node().getComputedTextLength();
+      t.attr("x", x(m.x) + 4 + tw > w - right ? x(m.x) - 4 - tw : x(m.x) + 4);
+    });
+    opt.series.forEach((s) => {
+      const pts = s.rows.filter((r) => ok(s, r));
+      svg.append("path").datum(pts).attr("fill", "none").style("stroke", s.color).attr("stroke-width", s.width || 1.5)
+        .attr("stroke-dasharray", s.dash || null).attr("d", d3.line().x((r) => x(r[s.x])).y((r) => y(r[s.y])));
+      if (s.dots) svg.append("g").selectAll("circle").data(pts).join("circle").attr("r", 2.5).style("fill", s.color)
+        .attr("cx", (r) => x(r[s.x])).attr("cy", (r) => y(r[s.y]));
+    });
+    const tip = tipFor(el);
+    const cursor = svg.append("line").attr("y1", 8).attr("y2", h - 26).style("stroke", "var(--cds-chart-reference)").attr("visibility", "hidden");
+    svg.append("rect").attr("x", left).attr("y", 0).attr("width", w - right - left).attr("height", h).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const xv = x.invert(mx);
+        const lines = [[opt.xname || "step", (opt.xtip || fmt.int)(opt.xtip ? xv : Math.round(xv))]];
+        opt.series.forEach((s) => {
+          const pts = s.rows.filter((r) => ok(s, r));
+          if (!pts.length) return;
+          const i = d3.bisector((r) => r[s.x]).center(pts, xv);
+          if (Math.abs(x(pts[i][s.x]) - mx) > Math.max(30, (w - left) / pts.length)) return;
+          lines.push([s.label, (s.fmt || yFmt)(pts[i][s.y])]);
+        });
+        cursor.attr("x1", mx).attr("x2", mx).attr("visibility", "visible");
+        tip.show(mx, my, lines);
+      })
+      .on("pointerleave", () => { cursor.attr("visibility", "hidden"); tip.hide(); });
+  }
+
+  function barChart(el, opt) {
+    // opt.rows, opt.x, opt.y, opt.color(row), opt.zero, opt.yfmt, opt.label, opt.tip(row)
+    const { w, h } = sizeOf(el);
+    el.replaceChildren();
+    const rows = opt.rows.filter((r) => r[opt.y] != null);
+    if (!rows.length) { el.textContent = "No data."; return; }
+    const ext = d3.extent(rows, (r) => r[opt.y]);
+    const y = d3.scaleLinear().domain([Math.min(0, ext[0]), Math.max(0, ext[1])]).nice().range([h - 26, 8]);
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", opt.label);
+    const probe = svg.append("g").attr("class", "axis").call(d3.axisLeft(y).ticks(5, opt.yfmt));
+    const left = Math.ceil(probe.node().getBBox().width) + 6;
+    probe.remove();
+    const x = d3.scaleBand().domain(rows.map((r) => r[opt.x])).range([left, w - 10]).padding(0.2);
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - 10)).tickFormat(""));
+    svg.append("g").selectAll("rect").data(rows).join("rect")
+      .attr("x", (r) => x(r[opt.x])).attr("width", x.bandwidth())
+      .attr("y", (r) => y(Math.max(0, r[opt.y]))).attr("height", (r) => Math.abs(y(r[opt.y]) - y(0)))
+      .style("fill", opt.color);
+    const every = Math.ceil(rows.length / Math.max(2, Math.floor((w - left) / 60)));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${y(0)})`)
+      .call(d3.axisBottom(x).tickValues(rows.map((r) => r[opt.x]).filter((_, i) => i % every === 0)).tickFormat(opt.xfmt || d3.format("~s")));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5, opt.yfmt));
+    const tip = tipFor(el);
+    svg.append("rect").attr("x", left).attr("y", 0).attr("width", w - 10 - left).attr("height", h).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const i = Math.min(rows.length - 1, Math.max(0, Math.floor((mx - left) / x.step())));
+        tip.show(mx, my, opt.tip(rows[i]));
+      })
+      .on("pointerleave", () => tip.hide());
+  }
+
+  Object.assign(window.th, { lineChart, barChart, failText, tipFor, sizeOf });
+})();
+</script>
+
+<script>
+(function () {
+  const { fmt } = window.th;
+  const one = (id, field, f) => (el) => {
+    const d = dash.data(id);
+    el.classList.remove("dash-skeleton");
+    if (d.status !== "ok" || !d.data.length || d.data[0][field] == null) { el.textContent = "—"; return; }
+    el.textContent = f(d.data[0][field]);
+  };
+  const signed = (v) => (+v < 0 ? "−" : "+") + d3.format(".4f")(Math.abs(+v));
+  const H = "headline";
+  dash.draw("snapshot", one(H, "snapshot", (v) => d3.utcFormat("%b %-d, %Y %H:%M UTC")(new Date(v))));
+  dash.draw("h_lastval", one(H, "last_val_step", (v) => fmt.int(+v)));
+  dash.draw("h_new", one(H, "new_old_protocol", (v) => fmt.loss(+v)));
+  dash.draw("h_diff", one(H, "difference_now", signed));
+  dash.draw("h_oldfinal", one(H, "old_final", (v) => fmt.loss(+v)));
+  dash.draw("h_cross", one(H, "cross_step", (v) => fmt.int(Math.round(+v))));
+  dash.draw("h_fc", one(H, "forecast_final", (v) => fmt.loss(+v)));
+  dash.draw("h_oldtok", one(H, "old_total_real_tokens_b", (v) => d3.format(".2f")(+v)));
+  dash.draw("h_eqtok", one(H, "new_at_equal_tokens", (v) => fmt.loss(+v)));
+  dash.draw("h_prob", one("summary", "problems", (v) => fmt.int(+v)));
+  dash.draw("h_watch", one("summary", "watches", (v) => fmt.int(+v)));
+  dash.draw("h_ok", one("summary", "oks", (v) => fmt.int(+v)));
+  dash.draw("h_worst", one("checks", "check", (v) => String(v)));
+  dash.draw("h_stall", one(H, "new_stall_share", (v) => fmt.pct(+v)));
+  dash.draw("h_scanned", one(H, "scanned", (v) => fmt.int(+v)));
+  dash.draw("h_fams", one(H, "families_flagged", (v) => fmt.int(+v)));
+  dash.draw("h_famwatch", one(H, "families_watch", (v) => (+v === 0 ? "none" : fmt.int(+v))));
+  dash.draw("t_diff", one(H, "difference_now", signed));
+  dash.draw("t_diffstep", one(H, "last_val_step", (v) => fmt.int(+v)));
+  dash.draw("t_fc", one(H, "forecast_final", (v) => fmt.loss(+v)));
+  dash.draw("t_fclo", one(H, "forecast_low", (v) => fmt.loss(+v)));
+  dash.draw("t_fchi", one(H, "forecast_high", (v) => fmt.loss(+v)));
+  dash.draw("t_oldfinal", one(H, "old_final", (v) => fmt.loss(+v)));
+  dash.draw("t_cross", one(H, "cross_step", (v) => fmt.int(Math.round(+v))));
+  dash.draw("t_crossshare", one(H, "cross_share", (v) => fmt.pct0(+v)));
+  dash.draw("t_mfu", one(H, "new_useful_mfu", (v) => fmt.pct(+v)));
+  dash.draw("t_oldmfu", one(H, "old_useful_mfu", (v) => fmt.pct(+v)));
+  dash.draw("t_step", one(H, "step", (v) => fmt.int(+v)));
+  dash.draw("t_planned", one(H, "steps_planned", (v) => fmt.int(+v)));
+  dash.draw("t_spend", one("summary", "spend_usd", (v) => fmt.usd(+v)));
+  dash.draw("t_spendproj", one("summary", "spend_projected_usd", (v) => fmt.usd(+v)));
+  dash.draw("bt_rmse", one(H, "backtest_rmse", (v) => d3.format(".4f")(+v)));
+  dash.draw("bt_n", one(H, "backtest_n", (v) => fmt.int(+v)));
+  dash.draw("bt_max", one(H, "backtest_max_error", (v) => d3.format(".4f")(+v)));
+  dash.draw("fc_h1", one(H, "forecast_horizon", (v) => fmt.int(+v)));
+
+  dash.draw("checks", (tbody) => {
+    const d = dash.data("checks");
+    tbody.replaceChildren();
+    if (d.status !== "ok") {
+      if (d.status === "error") { const td = tbody.insertRow().insertCell(); td.colSpan = 6; td.className = "th-fail"; td.textContent = "The checks failed to load."; }
+      return;
+    }
+    d.data.forEach((c) => {
+      const tr = tbody.insertRow();
+      const pill = document.createElement("span");
+      pill.className = "th-pill " + c.status;
+      pill.textContent = c.status;
+      tr.insertCell().append(pill);
+      tr.insertCell().textContent = c.area;
+      tr.insertCell().textContent = c.check;
+      const v = tr.insertCell(); v.className = "v"; v.style.textAlign = "left"; v.textContent = c.value;
+      tr.insertCell().textContent = c.rule;
+      const det = tr.insertCell(); det.className = "d"; det.textContent = c.detail;
+    });
+  });
+
+  dash.draw("efftable", (tbody) => {
+    const d = dash.data("efficiency");
+    tbody.replaceChildren();
+    if (d.status !== "ok") {
+      if (d.status === "error") { const td = tbody.insertRow().insertCell(); td.colSpan = 9; td.className = "th-fail"; td.textContent = "The efficiency figures failed to load."; }
+      return;
+    }
+    const cols = [["step_s", d3.format(".2f")], ["model_tflops", d3.format(".0f")], ["mfu", fmt.pct], ["real_token_share", fmt.pct], ["useful_mfu", fmt.pct], ["real_tokens_per_s", d3.format(",.0f")], ["usd_per_billion_real_tokens", fmt.usd], ["stalls", fmt.int]];
+    d.data.forEach((r) => {
+      const tr = tbody.insertRow();
+      tr.insertCell().textContent = r.run;
+      cols.forEach(([k, f]) => { const td = tr.insertCell(); td.className = "v"; td.textContent = r[k] == null ? "—" : f(+r[k]); });
+    });
+  });
+})();
+</script>
+
+<script>
+(function () {
+  const { lineChart, barChart, failText, fmt } = window.th;
+  const ok = (...ids) => ids.every((id) => dash.data(id).status === "ok");
+  const bad = (...ids) => ids.map((id) => dash.data(id).status).find((s) => s !== "ok") || "ok";
+  const num = (rows, keys) => rows.map((r) => { const o = { ...r }; keys.forEach((k) => { if (o[k] != null) o[k] = +o[k]; }); return o; });
+  const POSITIONS_B = (32 * 8 * 2048) / 1e9;
+  const state = { xaxis: "step" };
+  document.querySelectorAll("[data-xaxis]").forEach((btn) => btn.addEventListener("click", () => {
+    state.xaxis = btn.dataset.xaxis;
+    document.querySelectorAll("[data-xaxis]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+    dash.draw("versus");
+  }));
+
+  dash.calc("time_per_1000", {
+    title: "Hours per 1,000 steps, by kind",
+    description: "Each run's compute, checkpoint-stall and validation hours divided by its steps, times 1,000.",
+    inputs: ["efficiency"],
+    fn: (efficiency) => efficiency.map((r) => ({
+      run: r.run,
+      compute: (+r.compute_h / +r.steps) * 1000,
+      checkpoint: (+r.checkpoint_only_h / +r.steps) * 1000,
+      validation: (+r.eval_and_checkpoint_h / +r.steps) * 1000,
+    })),
+  });
+
+  dash.draw("versus", (el) => {
+    if (!ok("compare_val", "forecast", "headline")) return failText(el, bad("compare_val", "forecast", "headline"));
+    const v = num(dash.data("compare_val").data, ["step", "old", "new_old_protocol", "new_packed", "old_real_tokens_b", "new_real_tokens_b"]);
+    const f = num(dash.data("forecast").data, ["step", "forecast", "low", "high"]).map((r) => ({ ...r, tok: r.step * POSITIONS_B }));
+    const hd = dash.data("headline").data[0];
+    const byTok = state.xaxis === "tokens";
+    const xo = byTok ? "old_real_tokens_b" : "step", xn = byTok ? "new_real_tokens_b" : "step", xf = byTok ? "tok" : "step";
+    lineChart(el, {
+      label: byTok ? "Validation loss by real tokens seen, old and new runs" : "Validation loss by step, old and new runs",
+      ylog: true, xname: byTok ? "real tokens (B)" : "step", xtip: byTok ? d3.format(".2f") : null, xfmt: byTok ? "~g" : "~s",
+      refs: [{ y: +hd.old_final, label: "old run final " + fmt.loss(+hd.old_final) }],
+      vmarks: byTok ? [{ x: +hd.old_total_real_tokens_b, label: "old run's total" }] : [{ x: +hd.cross_step, label: "new passes old final" }],
+      bands: [{ rows: f, x: xf, lo: "low", hi: "high", color: dash.colors[0] }],
+      series: [
+        { rows: v, x: xo, y: "old", color: dash.colors[1], width: 2, dots: true, label: "old", fmt: fmt.loss },
+        { rows: v, x: xn, y: "new_old_protocol", color: dash.colors[0], width: 2, dots: true, label: "new, old protocol", fmt: fmt.loss },
+        { rows: v, x: xn, y: "new_packed", color: dash.colors[0], dash: "5 3", label: "new, packed", fmt: fmt.loss },
+        { rows: f.slice(1), x: xf, y: "forecast", color: dash.colors[0], dash: "2 3", label: "forecast", fmt: fmt.loss },
+      ],
+    });
+  });
+
+  dash.draw("diff", (el) => {
+    if (!ok("compare_val")) return failText(el, bad("compare_val"));
+    barChart(el, {
+      rows: num(dash.data("compare_val").data, ["step", "difference"]), x: "step", y: "difference",
+      color: () => "var(--color-ok)", yfmt: "+.2f", label: "New minus old validation loss by step",
+      tip: (r) => [["step", fmt.int(r.step)], ["new − old", d3.format("+.4f")(r.difference)]],
+    });
+  });
+
+  dash.draw("backtest", (el) => {
+    if (!ok("backtest")) return failText(el, bad("backtest"));
+    barChart(el, {
+      rows: num(dash.data("backtest").data, ["from_step", "to_step", "predicted", "actual", "error"]), x: "from_step", y: "error",
+      color: () => dash.colors[0], yfmt: "+.3f", label: "Forecast error by starting step",
+      tip: (r) => [["from step", fmt.int(r.from_step)], ["to step", fmt.int(r.to_step)], ["predicted", fmt.loss(r.predicted)], ["actual", fmt.loss(r.actual)], ["error", d3.format("+.4f")(r.error)]],
+    });
+  });
+
+  dash.draw("ratio", (el) => {
+    if (!ok("backtest")) return failText(el, bad("backtest"));
+    lineChart(el, {
+      label: "Ratio of new to old loss drop by starting step", xname: "from step", refs: [{ y: 1 }], yfmt: d3.format(".2f"),
+      series: [{ rows: num(dash.data("backtest").data, ["from_step", "ratio"]), x: "from_step", y: "ratio", color: dash.colors[0], width: 2, dots: true, label: "ratio", fmt: d3.format(".3f") }],
+    });
+  });
+
+  dash.draw("timebars", (el) => {
+    const d = dash.data("time_per_1000");
+    if (d.status !== "ok" || !d.data) return failText(el, d.status);
+    const { w } = window.th.sizeOf(el);
+    el.replaceChildren();
+    const rows = d.data, keys = ["compute", "checkpoint", "validation"];
+    const h = 34 * rows.length + 30, left = 44, right = 54;
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", "Hours per 1,000 steps for old and new runs, split into training, checkpoint stalls and validation");
+    const max = d3.max(rows, (r) => keys.reduce((s, k) => s + r[k], 0));
+    const x = d3.scaleLinear().domain([0, max]).nice().range([left, w - right]);
+    const y = d3.scaleBand().domain(rows.map((r) => r.run)).range([4, h - 26]).padding(0.25);
+    rows.forEach((r) => {
+      let acc = 0;
+      keys.forEach((k, i) => {
+        svg.append("rect").attr("x", x(acc)).attr("y", y(r.run)).attr("height", y.bandwidth()).attr("width", Math.max(0, x(acc + r[k]) - x(acc))).style("fill", dash.colors[i]);
+        acc += r[k];
+      });
+      svg.append("text").attr("class", "lbl").attr("x", x(acc) + 4).attr("y", y(r.run) + y.bandwidth() / 2 + 4).text(d3.format(".2f")(acc) + " h");
+    });
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - 26})`).call(d3.axisBottom(x).ticks(4).tickFormat((v) => v + " h"));
+    const tip = window.th.tipFor(el);
+    svg.append("rect").attr("x", left).attr("y", 0).attr("width", w - left).attr("height", h).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const r = rows.find((q) => my >= y(q.run) - 4 && my <= y(q.run) + y.bandwidth() + 4);
+        if (!r) return tip.hide();
+        tip.show(mx, my, [["run", r.run], ["training", d3.format(".3f")(r.compute) + " h"], ["checkpoint stalls", d3.format(".3f")(r.checkpoint) + " h"], ["validation + checkpoint", d3.format(".3f")(r.validation) + " h"]]);
+      })
+      .on("pointerleave", () => tip.hide());
+  });
+
+  dash.draw("steptime", (el) => {
+    if (!ok("compare_train")) return failText(el, bad("compare_train"));
+    const t = num(dash.data("compare_train").data, ["step", "old_step_s", "new_step_s"]).filter((r) => r.step > 200);
+    lineChart(el, {
+      label: "Seconds per step by step, old and new runs", yfmt: d3.format(".2f"),
+      series: [
+        { rows: t, x: "step", y: "old_step_s", color: dash.colors[1], width: 2, label: "old", fmt: d3.format(".3f") },
+        { rows: t, x: "step", y: "new_step_s", color: dash.colors[0], width: 2, label: "new", fmt: d3.format(".3f") },
+      ],
+    });
+  });
+
+  dash.draw("grad", (el) => {
+    if (!ok("compare_train")) return failText(el, bad("compare_train"));
+    const t = num(dash.data("compare_train").data, ["step", "old_grad_norm", "new_grad_norm"]);
+    lineChart(el, {
+      label: "Gradient norm by step, old and new runs, log scale, with clip threshold", ylog: true, refs: [{ y: 1, label: "clip 1.0" }],
+      series: [
+        { rows: t, x: "step", y: "old_grad_norm", color: dash.colors[1], width: 1.5, label: "old", fmt: d3.format(".3f") },
+        { rows: t, x: "step", y: "new_grad_norm", color: dash.colors[0], width: 1.5, label: "new", fmt: d3.format(".3f") },
+      ],
+    });
+  });
+
+  dash.draw("loss", (el) => {
+    if (!ok("train", "val")) return failText(el, bad("train", "val"));
+    const t = num(dash.data("train").data, ["step", "loss"]);
+    const v = num(dash.data("val").data, ["step", "val_packed", "val_old_protocol"]);
+    lineChart(el, {
+      label: "New run train and validation loss by step, log scale", ylog: true,
+      series: [
+        { rows: t, x: "step", y: "loss", color: "var(--cds-chart-muted)", label: "train", fmt: fmt.loss },
+        { rows: v, x: "step", y: "val_packed", color: dash.colors[0], width: 2, dots: true, label: "val packed", fmt: fmt.loss },
+        { rows: v, x: "step", y: "val_old_protocol", color: dash.colors[1], dash: "5 3", label: "val old protocol", fmt: fmt.loss },
+      ],
+    });
+  });
+
+  dash.draw("gap", (el) => {
+    if (!ok("val")) return failText(el, bad("val"));
+    const v = num(dash.data("val").data, ["step", "val_packed", "train_ma100"]).map((r) => ({ step: r.step, gap: r.val_packed - r.train_ma100 }));
+    lineChart(el, {
+      label: "Validation minus train loss by step", refs: [{ y: 0 }], yfmt: d3.format("+.3f"),
+      series: [{ rows: v, x: "step", y: "gap", color: dash.colors[0], width: 2, dots: true, label: "val − train" }],
+    });
+  });
+
+  dash.draw("lr", (el) => {
+    if (!ok("train")) return failText(el, bad("train"));
+    lineChart(el, {
+      label: "Learning rate by step", yfmt: d3.format(".1e"),
+      series: [{ rows: num(dash.data("train").data, ["step", "lr"]), x: "step", y: "lr", color: dash.colors[0], width: 2, label: "lr" }],
+    });
+  });
+
+  dash.draw("finalnorm", (el) => {
+    if (!ok("final_norm")) return failText(el, bad("final_norm"));
+    lineChart(el, {
+      label: "Final norm output size by step",
+      series: [{ rows: num(dash.data("final_norm").data, ["step", "final_norm_output"]), x: "step", y: "final_norm_output", color: dash.colors[0], width: 2, label: "final norm", fmt: d3.format(".1f") }],
+    });
+  });
+
+  dash.draw("tps", (el) => {
+    if (!ok("train")) return failText(el, bad("train"));
+    lineChart(el, {
+      label: "Tokens per second by step, with baseline", refs: [{ y: 104889, label: "baseline" }], ydomain: [90000, 120000],
+      series: [{ rows: num(dash.data("train").data, ["step", "tokens_per_s"]).filter((r) => r.step > 25), x: "step", y: "tokens_per_s", color: dash.colors[0], label: "tokens/s", fmt: d3.format(",.0f") }],
+    });
+  });
+
+  dash.draw("gpu", (el) => {
+    if (!ok("system")) return failText(el, bad("system"));
+    const s = num(dash.data("system").data, ["hours", "gpu_util", "gpu_power_w"]).map((r) => ({ ...r, power_pct: r.gpu_power_w / 7 }));
+    lineChart(el, {
+      label: "GPU utilization and power by hour", ydomain: [0, 100], xname: "hour", xtip: d3.format(".1f"), xfmt: ".0f",
+      series: [
+        { rows: s, x: "hours", y: "gpu_util", color: dash.colors[0], label: "util %", fmt: d3.format(".0f") },
+        { rows: s, x: "hours", y: "power_pct", color: dash.colors[1], label: "power %", fmt: d3.format(".0f") },
+      ],
+    });
+  });
+
+  dash.draw("mem", (el) => {
+    if (!ok("system")) return failText(el, bad("system"));
+    lineChart(el, {
+      label: "Process memory in GB and host memory percent by hour", xname: "hour", xtip: d3.format(".1f"), xfmt: ".0f", ydomain: [0, 25],
+      series: [
+        { rows: num(dash.data("system").data, ["hours", "proc_rss_gb"]), x: "hours", y: "proc_rss_gb", color: dash.colors[0], width: 2, label: "RSS GB", fmt: d3.format(".1f") },
+        { rows: num(dash.data("system").data, ["hours", "host_mem_pct"]), x: "hours", y: "host_mem_pct", color: dash.colors[1], width: 2, label: "host %", fmt: d3.format(".1f") },
+      ],
+    });
+  });
+})();
+</script>
+
+<script>
+(function () {
+  const { failText, tipFor, sizeOf, fmt } = window.th;
+  const LOG = new Set(["residual_norm", "q_proj_output_norm", "k_proj_output_norm", "v_proj_output_norm", "out_proj_output_norm", "w_down_output_norm", "grad_norm", "update_to_weight", "max_attention_logit"]);
+  const state = { metric: "residual_norm", rownorm: false };
+  document.querySelectorAll("#th-metric").forEach((sel) => sel.addEventListener("change", () => { state.metric = sel.value; dash.draw("heatmap"); dash.draw("profile"); }));
+  document.querySelectorAll("#th-rownorm").forEach((cb) => cb.addEventListener("change", () => { state.rownorm = cb.checked; dash.draw("heatmap"); }));
+  const vfmt = (m) => (m === "update_to_weight" ? d3.format(".2e") : m === "inactive_gate_share" ? d3.format(".1%") : d3.format(".4~g"));
+  const depthColor = (b) => d3.interpolateViridis(b / 19);
+
+  dash.draw("heatmap", (el) => {
+    const d = dash.data("health");
+    if (d.status !== "ok") return failText(el, d.status);
+    const m = state.metric;
+    const rows = d.data.map((r) => ({ step: +r.step, block: +r.block, v: r[m] == null ? null : +r[m] }));
+    const steps = [...new Set(rows.map((r) => r.step))].sort((a, b) => a - b);
+    const { w, h } = sizeOf(el);
+    el.replaceChildren();
+    const left = 58, bottom = 26, top = 4, right = 64;
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", `Heatmap of ${m} by block and step`);
+    const x = d3.scaleBand().domain(steps).range([left, w - right]);
+    const y = d3.scaleBand().domain(d3.range(20)).range([top, h - bottom]).paddingInner(0.04);
+    const log = LOG.has(m);
+    const pos = (v) => v != null && (!log || v > 0);
+    const tf = (v) => (log ? Math.log10(v) : v);
+    const byBlock = d3.group(rows.filter((r) => pos(r.v)), (r) => r.block);
+    const ext = d3.extent(rows.filter((r) => pos(r.v)), (r) => tf(r.v));
+    const blockExt = new Map([...byBlock].map(([b, rs]) => [b, d3.extent(rs, (r) => tf(r.v))]));
+    const color = (r) => {
+      if (!pos(r.v)) return "var(--cds-chart-muted)";
+      const [a, b] = state.rownorm ? blockExt.get(r.block) : ext;
+      return d3.interpolateViridis(b > a ? (tf(r.v) - a) / (b - a) : 0.5);
+    };
+    svg.append("g").selectAll("rect").data(rows).join("rect")
+      .attr("x", (r) => x(r.step)).attr("y", (r) => y(r.block)).attr("width", x.bandwidth() + 0.5).attr("height", y.bandwidth()).attr("fill", color);
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).tickFormat((b) => "block " + b).tickValues(d3.range(0, 20, 2)));
+    const xs = d3.scaleLinear().domain(d3.extent(steps)).range([left + x.bandwidth() / 2, w - right - x.bandwidth() / 2]);
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - bottom})`).call(d3.axisBottom(xs).ticks(Math.max(2, Math.floor((w - left - right) / 80)), "~s"));
+    if (!state.rownorm && ext[0] != null) {
+      const lg = svg.append("g").attr("transform", `translate(${w - right + 12},${top})`);
+      const lh = h - bottom - top, n = 40;
+      lg.selectAll("rect").data(d3.range(n)).join("rect").attr("x", 0).attr("width", 10)
+        .attr("y", (i) => lh - ((i + 1) / n) * lh).attr("height", lh / n + 0.5).attr("fill", (i) => d3.interpolateViridis(i / (n - 1)));
+      const ls = d3.scaleLinear().domain(ext).range([lh, 0]);
+      lg.append("g").attr("class", "axis").attr("transform", "translate(10,0)")
+        .call(d3.axisRight(ls).ticks(4).tickFormat((v) => d3.format(".3~g")(log ? Math.pow(10, v) : v)));
+    }
+    const tip = tipFor(el);
+    const f = vfmt(m);
+    svg.append("rect").attr("x", left).attr("y", top).attr("width", w - right - left).attr("height", h - bottom - top).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const si = Math.min(steps.length - 1, Math.max(0, Math.floor((mx - left) / x.step())));
+        const bi = Math.min(19, Math.max(0, Math.floor((my - top) / y.step())));
+        const r = rows.find((q) => q.step === steps[si] && q.block === bi);
+        tip.show(mx, my, [["block", String(bi)], ["step", fmt.int(steps[si])], [m, r && r.v != null ? f(r.v) : "—"]]);
+      })
+      .on("pointerleave", () => tip.hide());
+  });
+
+  const profileSteps = () => {
+    const d = dash.data("depth_profile");
+    return d.status === "ok" ? [...new Set(d.data.map((r) => +r.step))].sort((a, b) => a - b) : [];
+  };
+  const stepColor = (i, n) => d3.interpolateViridis(0.1 + (0.8 * i) / Math.max(1, n - 1));
+
+  dash.draw("profilelegend", (el) => {
+    const steps = profileSteps();
+    el.replaceChildren(...steps.map((s, i) => {
+      const sp = document.createElement("span");
+      sp.style.setProperty("--sw", stepColor(i, steps.length));
+      sp.textContent = "step " + fmt.int(s);
+      return sp;
+    }));
+  });
+
+  dash.draw("profile", (el) => {
+    const d = dash.data("depth_profile");
+    if (d.status !== "ok") return failText(el, d.status);
+    const m = state.metric === "inactive_gate_share" ? "residual_norm" : state.metric;
+    const steps = profileSteps();
+    const rows = d.data.map((r) => ({ step: +r.step, block: +r.block, v: r[m] == null ? null : +r[m] }));
+    window.th.lineChart(el, {
+      label: `${m} by block at ${steps.length} steps`, xname: "block", xfmt: "d", ylog: LOG.has(m),
+      series: steps.map((s, i) => ({ rows: rows.filter((r) => r.step === s), x: "block", y: "v", color: stepColor(i, steps.length), width: 2, label: "step " + fmt.int(s), fmt: vfmt(m) })),
+    });
+  });
+
+  dash.draw("families", (grid) => {
+    const fams = dash.data("anomalies"), ser = dash.data("anomaly_series");
+    grid.replaceChildren();
+    if (fams.status !== "ok" || ser.status !== "ok") {
+      if ([fams.status, ser.status].includes("error")) { const p = document.createElement("p"); p.className = "th-fail"; p.textContent = "The scan results failed to load."; grid.append(p); }
+      return;
+    }
+    const bySeries = d3.group(ser.data.map((r) => ({ family: r.family, block: +r.block, step: +r.step, value: +r.value })), (r) => r.family, (r) => r.block);
+    const pending = [];
+    fams.data.forEach((f) => {
+      if (f.family == null) return;
+      const card = document.createElement("div");
+      card.className = "th-card th-fam";
+      const head = document.createElement("div"); head.className = "th-fam-head";
+      const h3 = document.createElement("h3"); h3.textContent = f.family;
+      const pill = document.createElement("span");
+      pill.className = "th-pill " + (f.verdict.startsWith("watch") ? "watch" : f.verdict.startsWith("expected") ? "muted" : "ok");
+      const [verdictShort, verdictWhy] = f.verdict.split(": ");
+      pill.textContent = verdictShort;
+      head.append(h3, pill);
+      const stats = document.createElement("p"); stats.className = "th-fam-stats";
+      const parts = [`${f.flagged} of ${f.of} flagged`];
+      if (+f.shrinking) parts.push(`${f.shrinking} shrinking`);
+      if (+f.growing) parts.push(`${f.growing} growing`);
+      if (+f.jumps) parts.push(`jump at step ${fmt.int(+f.worst_jump_step)}`);
+      parts.push(`median late change ${d3.format("+.1%")(+f.median_late_change)}`);
+      stats.textContent = parts.join(" · ");
+      const why = document.createElement("p"); why.className = "th-fam-stats"; why.textContent = verdictWhy || "";
+      const chart = document.createElement("div"); chart.className = "th-chart short";
+      card.append(head, stats, chart, why);
+      grid.append(card);
+      pending.push([f, chart]);
+    });
+    // The auto-fit grid narrows its columns as cards arrive, so widths are read only once all are in.
+    pending.forEach(([f, chart]) => {
+      const blocks = bySeries.get(f.family);
+      if (!blocks) return;
+      const { w, h } = sizeOf(chart);
+      const all = [...blocks.values()].flat();
+      const log = LOG.has(f.family) && all.every((r) => r.value > 0);
+      const x = d3.scaleLinear().domain(d3.extent(all, (r) => r.step)).range([2, w - 2]);
+      const y = (log ? d3.scaleLog() : d3.scaleLinear()).domain(d3.extent(all, (r) => r.value)).range([h - 4, 4]);
+      const svg = d3.select(chart).append("svg").attr("height", h).attr("role", "img").attr("aria-label", `${f.family} after step 2000, one line per block`);
+      [...blocks.entries()].forEach(([b, rs]) => {
+        svg.append("path").datum(rs).attr("fill", "none").attr("stroke", b < 0 ? null : depthColor(b)).style("stroke", b < 0 ? dash.colors[0] : null)
+          .attr("stroke-width", b < 0 ? 1.5 : 1).attr("opacity", b < 0 ? 1 : 0.85)
+          .attr("d", d3.line().x((r) => x(r.step)).y((r) => y(r.value)));
+      });
+      const tip = tipFor(chart);
+      svg.append("rect").attr("width", w).attr("height", h).attr("fill", "transparent")
+        .on("pointermove", (ev) => {
+          const [mx, my] = d3.pointer(ev);
+          const sv = x.invert(mx), yv = y.invert(my);
+          let best = null;
+          blocks.forEach((rs, b) => { const r = rs[d3.bisector((q) => q.step).center(rs, sv)]; const dd = Math.abs(y(r.value) - my); if (!best || dd < best.dd) best = { b, r, dd }; });
+          tip.show(mx, my, [[best.b < 0 ? "series" : "block", best.b < 0 ? f.family : String(best.b)], ["step", fmt.int(best.r.step)], ["value", d3.format(".4~g")(best.r.value)]]);
+        })
+        .on("pointerleave", () => tip.hide());
+    });
+  });
+
+  dash.draw("stalls", (el) => {
+    const d = dash.data("stalls");
+    if (d.status !== "ok") return failText(el, d.status);
+    const rows = d.data.map((r) => ({ step: +r.step, gap: +r.gap_s, val: r.with_validation === true || r.with_validation === "true" }));
+    const { w, h } = sizeOf(el);
+    el.replaceChildren();
+    const left = 44, bottom = 26;
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", "Seconds lost after each checkpoint step");
+    const x = d3.scaleLinear().domain([0, d3.max(rows, (r) => r.step) + 100]).range([left, w - 10]);
+    const y = d3.scaleLinear().domain([0, d3.max(rows, (r) => r.gap)]).nice().range([h - bottom, 8]);
+    const bw = Math.max(1, ((w - left - 10) / (rows.length + 1)) * 0.7);
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - 10)).tickFormat(""));
+    svg.append("g").selectAll("rect").data(rows).join("rect")
+      .attr("x", (r) => x(r.step) - bw / 2).attr("width", bw).attr("y", (r) => y(r.gap)).attr("height", (r) => y(0) - y(r.gap))
+      .style("fill", (r) => (r.val ? dash.colors[1] : dash.colors[0]));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - bottom})`).call(d3.axisBottom(x).ticks(Math.max(2, Math.floor((w - left) / 80)), "~s"));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickFormat((v) => v + " s"));
+    const tip = tipFor(el);
+    svg.append("rect").attr("x", left).attr("y", 0).attr("width", w - 10 - left).attr("height", h).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const r = rows[d3.bisector((q) => q.step).center(rows, x.invert(mx))];
+        tip.show(mx, my, [["step", fmt.int(r.step)], ["gap", d3.format(".0f")(r.gap) + " s"], ["validation", r.val ? "yes" : "no"]]);
+      })
+      .on("pointerleave", () => tip.hide());
+  });
+})();
+</script>
