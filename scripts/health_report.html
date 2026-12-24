@@ -80,7 +80,7 @@
   </header>
 
   <nav class="th-nav" aria-label="Sections">
-    <a href="#versus">Old vs new</a><a href="#forecast">Forecast</a><a href="#cost">Time and cost</a><a href="#checks">Checks</a><a href="#scan">Anomaly scan</a><a href="#blocks">Per-block health</a><a href="#loss">Loss and optimizer</a><a href="#system">System</a>
+    <a href="#versus">Old vs new</a><a href="#forecast">Forecast</a><a href="#cost">Time and cost</a><a href="#checks">Checks</a><a href="#scan">Anomaly scan</a><a href="#blocks">Per-block health</a><a href="#loss">Loss and optimizer</a><a href="#system">System</a><a href="#sft">SFT</a>
   </nav>
 
   <div class="th-tiles" id="tiles">
@@ -295,6 +295,93 @@
     </div>
   </section>
 
+  <section class="th-section" id="sft">
+    <h2>SFT run</h2>
+    <p class="th-sub">New SFT: W&amp;B objones25/llm-from-scratch-v2/cb2b1986, from the pretrained weights above. Old SFT: objones25/llm-training/0bcu0prs, 12,000 steps at the same batch and learning rates. Snapshot <span data-draw="s_snapshot" data-source="sft_summary" data-field="snapshot" data-row="0" class="dash-skeleton">—</span>.</p>
+    <p class="th-lede">The new SFT made one packed pass over SmolTalk: <b data-draw="s_step" data-source="sft_summary" data-field="step" data-row="0" class="dash-skeleton">—</b> steps, <b data-draw="s_tok" data-source="sft_summary" data-field="real_tokens_b" data-row="0" class="dash-skeleton">—</b>B real tokens, <b data-draw="s_hours" data-source="sft_summary" data-field="hours" data-row="0" class="dash-skeleton">—</b> hours and <b data-draw="s_spend" data-source="sft_summary" data-field="spend_usd" data-row="0" class="dash-skeleton">—</b> (W&amp;B train/spend_usd). Its SmolTalk validation loss fell from <b data-draw="s_vfirst" data-source="sft_summary" data-field="val_first" data-row="0" class="dash-skeleton">—</b> at step 500 to <b data-draw="s_vfinal" data-source="sft_summary" data-field="val_final" data-row="0" class="dash-skeleton">—</b>. The old SFT ran <b data-draw="s_oldsteps" data-source="sft_summary" data-field="old_steps" data-row="0" class="dash-skeleton">—</b> steps over about <b data-draw="s_oldtok" data-source="sft_summary" data-field="old_real_tokens_b" data-row="0" class="dash-skeleton">—</b>B real tokens in <b data-draw="s_oldhours" data-source="sft_summary" data-field="old_hours" data-row="0" class="dash-skeleton">—</b> hours.</p>
+    <p class="th-lede">Health checks: <b data-draw="s_prob" data-source="sft_summary" data-field="problems" data-row="0" class="dash-skeleton">—</b> problem, <b data-draw="s_watch" data-source="sft_summary" data-field="watches" data-row="0" class="dash-skeleton">—</b> to watch, <b data-draw="s_ok" data-source="sft_summary" data-field="oks" data-row="0" class="dash-skeleton">—</b> passing; the worst is <b data-draw="s_worst" data-source="sft_checks" data-field="check" data-row="0" class="dash-skeleton">—</b>. The scan flagged <b data-draw="s_flagged" data-source="sft_summary" data-field="flagged" data-row="0" class="dash-skeleton">—</b> of <b data-draw="s_scanned" data-source="sft_summary" data-field="scanned" data-row="0" class="dash-skeleton">—</b> series.</p>
+
+    <div class="th-tiles">
+      <div class="th-card" id="tile-sft-val" data-embeddable>
+        <div class="th-tile-label">SmolTalk validation loss, end of SFT</div>
+        <div class="th-tile-value"><span data-draw="st_val" data-source="sft_summary" data-field="val_final" data-row="0" class="dash-skeleton">—</span></div>
+        <div class="th-tile-sub">W&amp;B val/smoltalk_loss; mean train loss over the last 100 steps <span data-draw="st_train" data-source="sft_summary" data-field="train_loss_ma100" data-row="0">—</span></div>
+      </div>
+      <div class="th-card" id="tile-sft-cost" data-embeddable>
+        <div class="th-tile-label">SFT hours and cost</div>
+        <div class="th-tile-value"><span data-draw="st_hours" data-source="sft_summary" data-field="hours" data-row="0" class="dash-skeleton">—</span> h</div>
+        <div class="th-tile-sub">old SFT <span data-draw="st_oldhours" data-source="sft_summary" data-field="old_hours" data-row="0">—</span> h, <span data-draw="st_oldusd" data-source="sft_summary" data-field="old_usd_at_new_rate" data-row="0">—</span> at the new run's rate</div>
+      </div>
+      <div class="th-card" id="tile-sft-mfu" data-embeddable>
+        <div class="th-tile-label">Useful FLOP utilization, SFT</div>
+        <div class="th-tile-value"><span data-draw="st_mfu" data-source="sft_summary" data-field="useful_mfu" data-row="0" class="dash-skeleton">—</span></div>
+        <div class="th-tile-sub">old SFT: <span data-draw="st_oldmfu" data-source="sft_summary" data-field="old_useful_mfu" data-row="0">—</span>, assuming its rows were 43% full</div>
+      </div>
+    </div>
+
+    <div class="th-grid2" style="margin-top: var(--cds-gap-md)">
+      <div class="th-card th-tablewrap" id="sft-runs-card" data-embeddable>
+        <h3>SFT validation loss, each run against itself</h3>
+        <p class="th-note">Each run's validation loss as its own training code logged it. The two runs used different validation code, so read each row on its own; the evaluate stage scores both checkpoints with the same code. The middle column is where each run stood after as many real tokens as the new run saw in total; for the old run that assumes its rows were 43% full (design doc), an estimate.</p>
+        <table class="th-table" aria-label="SFT validation loss per run">
+          <thead><tr><th>Run</th><th>First validation</th><th>At the new run's <span data-draw="sr_tok" data-source="sft_summary" data-field="real_tokens_b" data-row="0">—</span>B real tokens</th><th>End</th><th>Change, first to end</th><th>Change after that token count</th></tr></thead>
+          <tbody data-draw="sft_runs" data-source="sft_summary"></tbody>
+        </table>
+      </div>
+      <div class="th-card" id="sft-loss-card" data-embeddable>
+        <h3>New SFT: train and validation loss</h3>
+        <p class="th-note">Train is averaged over 10-step bins.</p>
+        <div class="th-legend"><span style="--sw: var(--cds-chart-muted)">train</span><span data-sw="0">validation</span></div>
+        <div class="th-chart" data-draw="sft_loss" data-source="sft_train sft_val"></div>
+      </div>
+      <div class="th-card" id="sft-grad-card" data-embeddable>
+        <h3>New SFT: gradient norm before clipping</h3>
+        <p class="th-note">Log scale. Bin mean and the largest step in each 10-step bin; the dashed line is the clip threshold of 1.0.</p>
+        <div class="th-legend"><span data-sw="0">bin mean</span><span data-sw="1">bin max</span></div>
+        <div class="th-chart" data-draw="sft_grad" data-source="sft_train"></div>
+      </div>
+      <div class="th-card" id="sft-lr-card" data-embeddable>
+        <h3>New SFT: learning rate</h3>
+        <p class="th-note">50 warmup steps, then cosine decay from 3e-5 to 3e-6.</p>
+        <div class="th-chart" data-draw="sft_lr" data-source="sft_train"></div>
+      </div>
+    </div>
+
+    <div class="th-card th-tablewrap" id="sft-checks-card" data-embeddable style="margin-top: var(--cds-gap-md)">
+      <h3>SFT checks, worst first</h3>
+      <p class="th-note">The pretraining checks, run on the SFT run with validation on val/smoltalk_loss and warmup counted as the first 200 steps. The throughput check is left out: SFT has no smoke-run baseline.</p>
+      <table class="th-table" data-source="sft_checks" data-row-key="check" aria-label="SFT health checks">
+        <thead><tr><th data-field="status">Status</th><th data-field="area">Area</th><th data-field="check">Check</th><th data-field="value">Value</th><th data-field="rule">Passes when</th><th data-field="detail">What it means</th></tr></thead>
+        <tbody data-draw="sft_checks"></tbody>
+      </table>
+    </div>
+
+    <h3 style="margin: var(--cds-gap-md) 0 var(--cds-gap-xs)">SFT anomaly scan</h3>
+    <p class="th-note">Same rules as the pretraining scan, after step 200. The 19 health probes are too few for it, so only the train series are scanned.</p>
+    <div class="th-grid3" data-draw="sft_families" data-source="sft_anomalies sft_anomaly_series"></div>
+
+    <div class="th-grid2" style="margin-top: var(--cds-gap-md)">
+      <div class="th-card" id="sft-profile-card" data-embeddable>
+        <h3>New SFT: depth profile at three probes</h3>
+        <p class="th-note">The metric picked in Per-block health, across blocks at the first, middle and last SFT probe.</p>
+        <div class="th-legend" data-draw="sft_profilelegend" data-source="sft_depth_profile"></div>
+        <div class="th-chart" data-draw="sft_profile" data-source="sft_depth_profile"></div>
+      </div>
+      <div class="th-card" id="sft-gpu-card" data-embeddable>
+        <h3>New SFT: GPU utilization and power</h3>
+        <p class="th-note">5-minute means.</p>
+        <div class="th-legend"><span data-sw="0">utilization %</span><span data-sw="1">power, % of 700 W</span></div>
+        <div class="th-chart" data-draw="sft_gpu" data-source="sft_system"></div>
+      </div>
+      <div class="th-card" id="sft-mem-card" data-embeddable>
+        <h3>New SFT: process memory and host memory</h3>
+        <p class="th-note">5-minute means.</p>
+        <div class="th-legend"><span data-sw="0">process RSS, GB</span><span data-sw="1">host memory used, %</span></div>
+        <div class="th-chart" data-draw="sft_mem" data-source="sft_system"></div>
+      </div>
+    </div>
+  </section>
+
   <details class="th-foot" id="definitions">
     <summary>What the health metrics measure</summary>
     <dl>
@@ -368,17 +455,21 @@
     const y = (opt.ylog ? d3.scaleLog() : d3.scaleLinear()).domain(opt.ydomain || yExt).range([h - 26, 8]);
     if (!opt.ylog && !opt.ydomain) y.nice();
     const yFmt = opt.yfmt || (opt.ylog ? d3.format(".3~g") : d3.format("~s"));
+    // A log axis gets a tick at every 1-9 multiple; keep 1, 2 and 5 so each gridline has a label.
+    const logTicks = opt.ylog ? y.ticks(5).filter((v) => { const m = v / 10 ** Math.floor(Math.log10(v) + 1e-9); return [1, 2, 5].some((k) => Math.abs(m - k) < 1e-6); }) : null;
+    const tv = logTicks && logTicks.length >= 2 ? logTicks : null;
+    const yAxis = () => (tv ? d3.axisLeft(y).tickValues(tv).tickFormat(yFmt) : d3.axisLeft(y).ticks(5, yFmt));
     const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", opt.label);
-    const probe = svg.append("g").attr("class", "axis").call(d3.axisLeft(y).ticks(5, yFmt));
+    const probe = svg.append("g").attr("class", "axis").call(yAxis());
     const left = Math.ceil(probe.node().getBBox().width) + 6;
     probe.remove();
     const right = 10;
     const xExt = opt.xdomain || d3.extent(all, (d) => d[0]);
     const x = (opt.xlog ? d3.scaleLog() : d3.scaleLinear()).domain(xExt).range([left, w - right]);
     const xt = Math.max(2, Math.floor((w - left) / 80));
-    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - right)).tickFormat(""));
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(yAxis().tickSize(-(w - left - right)).tickFormat(""));
     svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - 26})`).call(d3.axisBottom(x).ticks(xt, opt.xfmt || "~s"));
-    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5, yFmt));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(yAxis());
     (opt.bands || []).forEach((b) => {
       const pts = b.rows.filter((r) => r[b.lo] != null);
       svg.append("path").datum(pts).style("fill", b.color).attr("opacity", 0.18)
@@ -513,9 +604,34 @@
   dash.draw("bt_n", one(H, "backtest_n", (v) => fmt.int(+v)));
   dash.draw("bt_max", one(H, "backtest_max_error", (v) => d3.format(".4f")(+v)));
   dash.draw("fc_h1", one(H, "backtest_horizon", (v) => fmt.int(+v)));
+  const S = "sft_summary";
+  const hours = (v) => d3.format(".1f")(+v);
+  dash.draw("s_snapshot", one(S, "snapshot", (v) => d3.utcFormat("%b %-d, %Y %H:%M UTC")(new Date(v))));
+  dash.draw("s_step", one(S, "step", (v) => fmt.int(+v)));
+  dash.draw("s_tok", one(S, "real_tokens_b", (v) => d3.format(".2f")(+v)));
+  dash.draw("s_hours", one(S, "hours", hours));
+  dash.draw("s_spend", one(S, "spend_usd", (v) => fmt.usd(+v)));
+  dash.draw("s_vfirst", one(S, "val_first", (v) => fmt.loss(+v)));
+  dash.draw("s_vfinal", one(S, "val_final", (v) => fmt.loss(+v)));
+  dash.draw("s_oldsteps", one(S, "old_steps", (v) => fmt.int(+v)));
+  dash.draw("s_oldtok", one(S, "old_real_tokens_b", (v) => d3.format(".2f")(+v)));
+  dash.draw("s_oldhours", one(S, "old_hours", hours));
+  dash.draw("s_prob", one(S, "problems", (v) => fmt.int(+v)));
+  dash.draw("s_watch", one(S, "watches", (v) => fmt.int(+v)));
+  dash.draw("s_ok", one(S, "oks", (v) => fmt.int(+v)));
+  dash.draw("s_worst", one("sft_checks", "check", (v) => String(v)));
+  dash.draw("s_flagged", one(S, "flagged", (v) => fmt.int(+v)));
+  dash.draw("s_scanned", one(S, "scanned", (v) => fmt.int(+v)));
+  dash.draw("st_val", one(S, "val_final", (v) => fmt.loss(+v)));
+  dash.draw("st_train", one(S, "train_loss_ma100", (v) => fmt.loss(+v)));
+  dash.draw("st_hours", one(S, "hours", hours));
+  dash.draw("st_oldhours", one(S, "old_hours", hours));
+  dash.draw("st_oldusd", one(S, "old_usd_at_new_rate", (v) => fmt.usd(+v)));
+  dash.draw("st_mfu", one(S, "useful_mfu", (v) => fmt.pct(+v)));
+  dash.draw("st_oldmfu", one(S, "old_useful_mfu", (v) => fmt.pct(+v)));
 
-  dash.draw("checks", (tbody) => {
-    const d = dash.data("checks");
+  const checksTable = (id) => (tbody) => {
+    const d = dash.data(id);
     tbody.replaceChildren();
     if (d.status !== "ok") {
       if (d.status === "error") { const td = tbody.insertRow().insertCell(); td.colSpan = 6; td.className = "th-fail"; td.textContent = "The checks failed to load."; }
@@ -533,7 +649,30 @@
       tr.insertCell().textContent = c.rule;
       const det = tr.insertCell(); det.className = "d"; det.textContent = c.detail;
     });
+  };
+  dash.draw("checks", checksTable("checks"));
+  dash.draw("sr_tok", one("sft_summary", "real_tokens_b", (v) => d3.format(".2f")(+v)));
+  dash.draw("sft_runs", (tbody) => {
+    const d = dash.data("sft_summary");
+    tbody.replaceChildren();
+    if (d.status !== "ok" || !d.data.length) {
+      if (d.status === "error") { const td = tbody.insertRow().insertCell(); td.colSpan = 6; td.className = "th-fail"; td.textContent = "The SFT summary failed to load."; }
+      return;
+    }
+    const r = d.data[0];
+    const loss = (v) => (v == null ? "—" : fmt.loss(+v));
+    const change = (v) => (v == null ? "—" : d3.format("+.4f")(-v));
+    const at = (v, step) => `${loss(v)} (step ${fmt.int(+step)})`;
+    const rows = [
+      ["new SFT, val/smoltalk_loss", at(r.val_first, r.val_first_step), loss(r.val_final) + " (its end)", at(r.val_final, r.step), change(+r.val_first - +r.val_final), "—"],
+      ["old SFT, val_loss", at(r.old_val_first, r.old_val_first_step), loss(r.old_val_at_new_tokens), at(r.old_val_final, r.old_steps), change(+r.old_val_first - +r.old_val_final), change(r.old_gain_after_new_tokens)],
+    ];
+    rows.forEach((cells) => {
+      const tr = tbody.insertRow();
+      cells.forEach((c, i) => { const td = tr.insertCell(); if (i) td.className = "v"; td.textContent = c; });
+    });
   });
+  dash.draw("sft_checks", checksTable("sft_checks"));
 
   dash.draw("efftable", (tbody) => {
     const d = dash.data("efficiency");
@@ -729,9 +868,9 @@
     });
   });
 
-  dash.draw("gpu", (el) => {
-    if (!ok("system")) return failText(el, bad("system"));
-    const s = num(dash.data("system").data, ["hours", "gpu_util", "gpu_power_w"]).map((r) => ({ ...r, power_pct: r.gpu_power_w / 7 }));
+  const gpuChart = (id) => (el) => {
+    if (!ok(id)) return failText(el, bad(id));
+    const s = num(dash.data(id).data, ["hours", "gpu_util", "gpu_power_w"]).map((r) => ({ ...r, power_pct: r.gpu_power_w / 7 }));
     lineChart(el, {
       label: "GPU utilization and power by hour", ydomain: [0, 100], xname: "hour", xtip: d3.format(".1f"), xfmt: ".0f",
       series: [
@@ -739,16 +878,51 @@
         { rows: s, x: "hours", y: "power_pct", color: dash.colors[1], label: "power %", fmt: d3.format(".0f") },
       ],
     });
-  });
+  };
+  dash.draw("gpu", gpuChart("system"));
+  dash.draw("sft_gpu", gpuChart("sft_system"));
 
-  dash.draw("mem", (el) => {
-    if (!ok("system")) return failText(el, bad("system"));
+  const memChart = (id) => (el) => {
+    if (!ok(id)) return failText(el, bad(id));
     lineChart(el, {
       label: "Process memory in GB and host memory percent by hour", xname: "hour", xtip: d3.format(".1f"), xfmt: ".0f", ydomain: [0, 25],
       series: [
-        { rows: num(dash.data("system").data, ["hours", "proc_rss_gb"]), x: "hours", y: "proc_rss_gb", color: dash.colors[0], width: 2, label: "RSS GB", fmt: d3.format(".1f") },
-        { rows: num(dash.data("system").data, ["hours", "host_mem_pct"]), x: "hours", y: "host_mem_pct", color: dash.colors[1], width: 2, label: "host %", fmt: d3.format(".1f") },
+        { rows: num(dash.data(id).data, ["hours", "proc_rss_gb"]), x: "hours", y: "proc_rss_gb", color: dash.colors[0], width: 2, label: "RSS GB", fmt: d3.format(".1f") },
+        { rows: num(dash.data(id).data, ["hours", "host_mem_pct"]), x: "hours", y: "host_mem_pct", color: dash.colors[1], width: 2, label: "host %", fmt: d3.format(".1f") },
       ],
+    });
+  };
+  dash.draw("mem", memChart("system"));
+  dash.draw("sft_mem", memChart("sft_system"));
+
+  dash.draw("sft_loss", (el) => {
+    if (!ok("sft_train", "sft_val")) return failText(el, bad("sft_train", "sft_val"));
+    lineChart(el, {
+      label: "New SFT train and validation loss by step", yfmt: d3.format(".2f"),
+      series: [
+        { rows: num(dash.data("sft_train").data, ["step", "loss"]), x: "step", y: "loss", color: "var(--cds-chart-muted)", label: "train", fmt: fmt.loss },
+        { rows: num(dash.data("sft_val").data, ["step", "val"]), x: "step", y: "val", color: dash.colors[0], width: 2, dots: true, label: "validation", fmt: fmt.loss },
+      ],
+    });
+  });
+
+  dash.draw("sft_grad", (el) => {
+    if (!ok("sft_train")) return failText(el, bad("sft_train"));
+    const t = num(dash.data("sft_train").data, ["step", "grad_norm", "grad_norm_max"]);
+    lineChart(el, {
+      label: "New SFT gradient norm by step, log scale, with clip threshold", ylog: true, refs: [{ y: 1, label: "clip 1.0" }],
+      series: [
+        { rows: t, x: "step", y: "grad_norm_max", color: dash.colors[1], width: 1, label: "max", fmt: d3.format(".3f") },
+        { rows: t, x: "step", y: "grad_norm", color: dash.colors[0], width: 1.5, label: "mean", fmt: d3.format(".3f") },
+      ],
+    });
+  });
+
+  dash.draw("sft_lr", (el) => {
+    if (!ok("sft_train")) return failText(el, bad("sft_train"));
+    lineChart(el, {
+      label: "New SFT learning rate by step", yfmt: d3.format(".1e"),
+      series: [{ rows: num(dash.data("sft_train").data, ["step", "lr"]), x: "step", y: "lr", color: dash.colors[0], width: 2, label: "lr" }],
     });
   });
 })();
@@ -759,7 +933,7 @@
   const { failText, tipFor, sizeOf, fmt } = window.th;
   const LOG = new Set(["residual_norm", "q_proj_output_norm", "k_proj_output_norm", "v_proj_output_norm", "out_proj_output_norm", "w_down_output_norm", "grad_norm", "update_to_weight", "max_attention_logit"]);
   const state = { metric: "residual_norm", rownorm: false };
-  document.querySelectorAll("#th-metric").forEach((sel) => sel.addEventListener("change", () => { state.metric = sel.value; dash.draw("heatmap"); dash.draw("profile"); }));
+  document.querySelectorAll("#th-metric").forEach((sel) => sel.addEventListener("change", () => { state.metric = sel.value; ["heatmap", "profile", "sft_profile", "profilelegend", "sft_profilelegend"].forEach((k) => dash.draw(k)); }));
   document.querySelectorAll("#th-rownorm").forEach((cb) => cb.addEventListener("change", () => { state.rownorm = cb.checked; dash.draw("heatmap"); }));
   const vfmt = (m) => (m === "update_to_weight" ? d3.format(".2e") : m === "inactive_gate_share" ? d3.format(".1%") : d3.format(".4~g"));
   const depthColor = (b) => d3.interpolateViridis(b / 19);
@@ -814,36 +988,45 @@
       .on("pointerleave", () => tip.hide());
   });
 
-  const profileSteps = () => {
-    const d = dash.data("depth_profile");
+  const profileSteps = (id) => {
+    const d = dash.data(id);
     return d.status === "ok" ? [...new Set(d.data.map((r) => +r.step))].sort((a, b) => a - b) : [];
   };
-  const stepColor = (i, n) => d3.interpolateViridis(0.1 + (0.8 * i) / Math.max(1, n - 1));
+  // From 0.35: the dark end of viridis is near-black and disappears on the dark theme.
+  const stepColor = (i, n) => d3.interpolateViridis(0.35 + (0.6 * i) / Math.max(1, n - 1));
 
-  dash.draw("profilelegend", (el) => {
-    const steps = profileSteps();
-    el.replaceChildren(...steps.map((s, i) => {
+  const profileMetric = () => (state.metric === "inactive_gate_share" ? "residual_norm" : state.metric);
+  const profileLegend = (id) => (el) => {
+    const steps = profileSteps(id);
+    const opt = document.querySelector(`#th-metric option[value="${profileMetric()}"]`);
+    const name = document.createElement("b");
+    name.textContent = opt ? opt.textContent : profileMetric();
+    el.replaceChildren(name, ...steps.map((s, i) => {
       const sp = document.createElement("span");
       sp.style.setProperty("--sw", stepColor(i, steps.length));
       sp.textContent = "step " + fmt.int(s);
       return sp;
     }));
-  });
+  };
+  dash.draw("profilelegend", profileLegend("depth_profile"));
+  dash.draw("sft_profilelegend", profileLegend("sft_depth_profile"));
 
-  dash.draw("profile", (el) => {
-    const d = dash.data("depth_profile");
+  const profileChart = (id) => (el) => {
+    const d = dash.data(id);
     if (d.status !== "ok") return failText(el, d.status);
-    const m = state.metric === "inactive_gate_share" ? "residual_norm" : state.metric;
-    const steps = profileSteps();
+    const m = profileMetric();
+    const steps = profileSteps(id);
     const rows = d.data.map((r) => ({ step: +r.step, block: +r.block, v: r[m] == null ? null : +r[m] }));
     window.th.lineChart(el, {
       label: `${m} by block at ${steps.length} steps`, xname: "block", xfmt: "d", ylog: LOG.has(m),
       series: steps.map((s, i) => ({ rows: rows.filter((r) => r.step === s), x: "block", y: "v", color: stepColor(i, steps.length), width: 2, label: "step " + fmt.int(s), fmt: vfmt(m) })),
     });
-  });
+  };
+  dash.draw("profile", profileChart("depth_profile"));
+  dash.draw("sft_profile", profileChart("sft_depth_profile"));
 
-  dash.draw("families", (grid) => {
-    const fams = dash.data("anomalies"), ser = dash.data("anomaly_series");
+  const familyGrid = (famId, serId, after) => (grid) => {
+    const fams = dash.data(famId), ser = dash.data(serId);
     grid.replaceChildren();
     if (fams.status !== "ok" || ser.status !== "ok") {
       if ([fams.status, ser.status].includes("error")) { const p = document.createElement("p"); p.className = "th-fail"; p.textContent = "The scan results failed to load."; grid.append(p); }
@@ -884,7 +1067,7 @@
       const log = LOG.has(f.family) && all.every((r) => r.value > 0);
       const x = d3.scaleLinear().domain(d3.extent(all, (r) => r.step)).range([2, w - 2]);
       const y = (log ? d3.scaleLog() : d3.scaleLinear()).domain(d3.extent(all, (r) => r.value)).range([h - 4, 4]);
-      const svg = d3.select(chart).append("svg").attr("height", h).attr("role", "img").attr("aria-label", `${f.family} after step 2000, one line per block`);
+      const svg = d3.select(chart).append("svg").attr("height", h).attr("role", "img").attr("aria-label", `${f.family} after step ${after}, one line per block`);
       [...blocks.entries()].forEach(([b, rs]) => {
         svg.append("path").datum(rs).attr("fill", "none").attr("stroke", b < 0 ? null : depthColor(b)).style("stroke", b < 0 ? dash.colors[0] : null)
           .attr("stroke-width", b < 0 ? 1.5 : 1).attr("opacity", b < 0 ? 1 : 0.85)
@@ -901,7 +1084,9 @@
         })
         .on("pointerleave", () => tip.hide());
     });
-  });
+  };
+  dash.draw("families", familyGrid("anomalies", "anomaly_series", 2000));
+  dash.draw("sft_families", familyGrid("sft_anomalies", "sft_anomaly_series", 200));
 
   dash.draw("stalls", (el) => {
     const d = dash.data("stalls");
