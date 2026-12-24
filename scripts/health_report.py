@@ -2,12 +2,12 @@
 
 Three subcommands, run from the repository root:
 
-    uv run python scripts/health_report.py fetch [--run objones25/llm-from-scratch-v2/4604b39f] [--dir DIR]
+    uv run python scripts/health_report.py fetch [--run ENTITY/PROJECT/ID] [--sft ENTITY/PROJECT/ID] [--dir DIR]
     uv run python scripts/health_report.py build [--dir DIR]
     uv run python scripts/health_report.py docs --blobs BLOBS.json [--dir DIR]
 
-``fetch`` downloads the new run and the old run named in artifacts/old_run.json (history, system metrics, config,
-GPU) into DIR (default .health_report, git-ignored). ``build`` turns them into one ``{rows, meta}`` JSON file
+``fetch`` downloads the new pretraining run, the old run named in artifacts/old_run.json, and both SFT runs
+(history, system metrics, config, GPU) into DIR (default .health_report, git-ignored). ``build`` turns them into one ``{rows, meta}`` JSON file
 per dataset in DIR/out. ``docs`` takes the uploaded files' blob URLs ({dataset: "/_blob/..."}) and writes the
 dashboard's dataset documents and page to DIR/docs, ready for db_write_files. The page is
 scripts/health_report.html. The calculations are plain functions of DataFrames, tested in
@@ -31,6 +31,7 @@ import pandas as pd
 __all__ = [
     "DATASETS",
     "Runs",
+    "SftRuns",
     "backtest",
     "build",
     "cross_step",
@@ -49,10 +50,16 @@ PAGE = Path(__file__).with_suffix(".html")
 OLD_RUN_RECORD = REPO / "artifacts" / "old_run.json"
 OLD_PROJECT = "objones25/llm-training"  # the project artifacts/old_run.json names in its source
 DEFAULT_RUN = "objones25/llm-from-scratch-v2/4604b39f"
+DEFAULT_SFT_RUN = "objones25/llm-from-scratch-v2/cb2b1986"
+# The old run's SFT: 12,000 steps from its pretrained weights, LR 3e-5 to 3e-6 after 300 warmup steps (its W&B config).
+OLD_SFT_RUN = "objones25/llm-training/0bcu0prs"
 DEFAULT_DIR = REPO / ".health_report"  # inside the repo so the artifact upload tool may attach its files
 DASHBOARD_TITLE = "Packed-data rerun: health and old vs new"
 
 OLD_FILL = 0.3905  # docs/old-model.md: mean fill of the old rows, measured with the recovered tokenizer
+OLD_SFT_FILL = 0.43  # design doc findings: the old SFT rows were 43% full
+SFT_VAL = "val/smoltalk_loss"
+SFT_WARMUP_END = 200  # 50 warmup steps; the loss falls steeply until about step 200
 # Dense BF16 tensor peak, TFLOP/s. nvidia.com/en-us/data-center/h100 lists 1,979 for H100 SXM with sparsity.
 PEAK_TFLOPS = {"NVIDIA H100 80GB HBM3": 1979 / 2}
 GPU_MEMORY_GB = {"NVIDIA H100 80GB HBM3": 80.0}
@@ -170,6 +177,51 @@ DATASETS: dict[str, tuple[str, str, str]] = {
         "Steps followed by a wall-clock gap over 3x the median step time.",
         "step is the step before the gap",
     ),
+    "sft_summary": (
+        "SFT: old vs new summary",
+        "Both SFT runs' steps, final validation loss, real tokens, hours, cost and FLOP utilization.",
+        f"one row; old real tokens assume rows {OLD_SFT_FILL:.0%} full (design doc), an estimate",
+    ),
+    "sft_compare_val": (
+        "SFT: validation loss by real tokens, old and new",
+        "Old run val_loss and new run val/smoltalk_loss at each validation. Each run used its own validation code.",
+        f"one row per run and validation; old real tokens = step x positions per step x {OLD_SFT_FILL}",
+    ),
+    "sft_checks": (
+        "SFT: health checks and verdicts",
+        "The pretraining checks run on the SFT run's W&B history, validation on val/smoltalk_loss.",
+        "thresholds are in each row's rule column",
+    ),
+    "sft_train": (
+        "SFT: train metrics, 10-step bins",
+        "train/loss, grad norm, learning rate and throughput from W&B, averaged over 10 steps.",
+        "10-step bins, max where named",
+    ),
+    "sft_val": (
+        "SFT: validation loss at each validation",
+        "val/smoltalk_loss from W&B, with mean train loss over 100 steps.",
+        "train_ma100: mean train/loss over the 100 steps ending at the step",
+    ),
+    "sft_depth_profile": (
+        "SFT: health by block at three steps",
+        "Per-block health metrics at the first, middle and last probe of SFT.",
+        "one row per block and step",
+    ),
+    "sft_anomalies": (
+        "SFT: anomaly scan by metric",
+        "Jumps and late drifts in the SFT run's series, grouped by metric. Same rules as the pretraining scan.",
+        f"after step {SFT_WARMUP_END}; series with fewer than 20 points there (the health probes) are not scanned",
+    ),
+    "sft_anomaly_series": (
+        "SFT: anomaly scan series",
+        "Every series of each flagged SFT metric, thinned.",
+        "about 60 points per series",
+    ),
+    "sft_system": (
+        "SFT: GPU and host metrics, 5-minute bins",
+        "W&B system metrics for the SFT run: GPU utilization, power, temperature, clock and memory.",
+        "5-minute bins, temperature is the max",
+    ),
 }
 
 Rows = list[dict[str, Any]]
@@ -185,6 +237,19 @@ class Runs:
     new_config: Mapping[str, Any]
     new_gpu: str
     old_segments: list[pd.DataFrame]
+    old_gpu: str
+    sft: SftRuns
+
+
+@dataclass(frozen=True)
+class SftRuns:
+    """The new SFT run and the old run's SFT, which ran in one W&B run."""
+
+    history: pd.DataFrame
+    system: pd.DataFrame
+    config: Mapping[str, Any]
+    gpu: str
+    old_history: pd.DataFrame
     old_gpu: str
 
 
@@ -440,11 +505,20 @@ def _check(rows: Rows, area: str, name: str, status: str, value: str, rule: str,
     rows.append({"area": area, "check": name, "status": status, "value": value, "rule": rule, "detail": detail})
 
 
-def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataFrame) -> Rows:
-    t, v, h, s = p.t, p.v, p.h, p.s
+def _checks(
+    frames: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame],
+    cfg: Mapping[str, Any],
+    gpu: str,
+    stall_rows: pd.DataFrame,
+    *,
+    val_col: str,
+    warmup_end: int,
+) -> Rows:
+    """Health checks on one run. ``frames`` are its steps, validations, health probes and system metrics."""
+    t, v, h, s = frames
     tr = cfg["train"]
     out: Rows = []
-    post = t.loc[WARMUP_END:]
+    post = t.loc[warmup_end:]
     train_ma = t["train/loss"].rolling(100).mean()
     last_step = int(t.index.max())
 
@@ -455,21 +529,21 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
         "Loss spikes",
         "ok" if not spikes else "problem",
         str(len(spikes)),
-        f"0 steps more than 8 robust SD above the rolling 201-step median, after step {WARMUP_END}",
+        f"0 steps more than 8 robust SD above the rolling 201-step median, after step {warmup_end}",
         "No step after warmup jumps above its neighbourhood." if not spikes else f"Spikes at steps {spikes[:5]}.",
     )
-    gap = float(v["val/packed_loss"].iloc[-1] - train_ma.loc[v.index[-1]])
+    gap = float(v[val_col].iloc[-1] - train_ma.loc[v.index[-1]])
     _check(
         out,
         "Loss",
         "Validation minus train loss",
         "ok" if gap < 0.05 else "watch",
         f"{gap:+.3f}",
-        "under 0.05 nats (val/packed_loss minus mean train loss over 100 steps)",
+        f"under 0.05 nats ({val_col} minus mean train loss over 100 steps)",
         "Validation tracks training: no sign of overfitting.",
     )
     if len(v) >= 3:
-        dv = float(v["val/packed_loss"].iloc[-1] - v["val/packed_loss"].iloc[-3])
+        dv = float(v[val_col].iloc[-1] - v[val_col].iloc[-3])
         span = int(v.index[-1] - v.index[-3])
         _check(
             out,
@@ -477,21 +551,21 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
             "Validation still improving",
             "ok" if dv < 0 else "watch",
             f"{dv:+.4f} over last {span} steps",
-            f"val/packed_loss lower than {span} steps ago",
+            f"{val_col} lower than {span} steps ago",
             "Validation loss is still falling." if dv < 0 else "Validation loss has stopped falling.",
         )
 
     clip_norm = float(tr["grad_clip_norm"])
     clip = float((post["train/grad_norm"] > clip_norm).mean())
-    early = float((t.loc[:WARMUP_END, "train/grad_norm"] > clip_norm).mean())
+    early = float((t.loc[:warmup_end, "train/grad_norm"] > clip_norm).mean())
     _check(
         out,
         "Optimizer",
         "Gradient clipping after warmup",
         "ok" if clip < 0.01 else "watch",
         f"{clip:.1%} of steps",
-        f"under 1% of steps past grad_clip_norm {clip_norm} after step {WARMUP_END}",
-        f"Before step {WARMUP_END}, {early:.0%} of steps clipped, as expected early on.",
+        f"under 1% of steps past grad_clip_norm {clip_norm} after step {warmup_end}",
+        f"Before step {warmup_end}, {early:.0%} of steps clipped, as expected early on.",
     )
     gmed = post["train/grad_norm"].rolling(201, center=True, min_periods=50).median()
     gspikes = [int(x) for x in post.index[post["train/grad_norm"] > 4 * gmed]]
@@ -506,7 +580,7 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
         if not spikes
         else "At least one gradient spike came with a loss spike.",
     )
-    if last_step - 5000 > WARMUP_END:
+    if last_step - 5000 > warmup_end:
         gn_a = float(t.loc[last_step - 5000 : last_step - 4000, "train/grad_norm"].median())
         gn_b = float(t.loc[last_step - 1000 :, "train/grad_norm"].median())
         _check(
@@ -577,7 +651,7 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
     growth = []
     for m in ("q_proj", "k_proj", "v_proj", "out_proj", "w_down"):
         for col in _block_cols(h, f"{m}_output_norm").columns:
-            sr = h[col].loc[WARMUP_END:]
+            sr = h[col].loc[warmup_end:]
             recent_from = sr.index[max(0, len(sr) - 21)]
             growth.append((float(sr.max() / sr.iloc[0]), col, int(sr.idxmax()), float(sr.iloc[-1] / sr[recent_from])))
     g_max, g_col, g_peak, g_recent = max(growth)
@@ -588,7 +662,7 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
         "Projection output growth",
         "problem" if rising else ("watch" if g_max >= 2 else "ok"),
         f"{g_max:.2f}x ({g_col.removeprefix('health/')})",
-        f"no projection output above 2x its step-{WARMUP_END} size and still rising",
+        f"no projection output above 2x its step-{warmup_end} size and still rising",
         f"Peaked at step {g_peak} and changed {g_recent - 1:+.0%} over the last 20 probes. "
         f"{len(rising)} projections are past 2x and still rising.",
     )
@@ -622,17 +696,18 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
         f"${stall_h * rate:.0f} at ${rate}/h so far. The checkpoint writes, fsyncs and re-reads the model and "
         "optimizer state to hash it (checkpoint.py).",
     )
-    base = float(cfg["throughput_baseline"])
-    tps = float(t["train/tokens_per_s"].iloc[-500:].median())
-    _check(
-        out,
-        "Efficiency",
-        "Throughput",
-        "ok" if tps > THROUGHPUT_ALERT_SHARE * base else "problem",
-        f"{tps / 1000:.1f}k tokens/s",
-        f"above {THROUGHPUT_ALERT_SHARE:.0%} of the {base / 1000:.1f}k baseline",
-        f"{tps / base:.0%} of baseline; max data wait after step 1: {t['train/data_wait_s'].iloc[1:].max():.2f} s.",
-    )
+    if cfg.get("throughput_baseline") is not None:  # SFT runs have no smoke-run baseline
+        base = float(cfg["throughput_baseline"])
+        tps = float(t["train/tokens_per_s"].iloc[-500:].median())
+        _check(
+            out,
+            "Efficiency",
+            "Throughput",
+            "ok" if tps > THROUGHPUT_ALERT_SHARE * base else "problem",
+            f"{tps / 1000:.1f}k tokens/s",
+            f"above {THROUGHPUT_ALERT_SHARE:.0%} of the {base / 1000:.1f}k baseline",
+            f"{tps / base:.0%} of baseline; max data wait after step 1: {t['train/data_wait_s'].iloc[1:].max():.2f} s.",
+        )
     mem, card = float(t["train/gpu_peak_mem_gb"].max()), GPU_MEMORY_GB[gpu]
     _check(
         out,
@@ -684,6 +759,164 @@ def _checks(p: _Prepared, cfg: Mapping[str, Any], gpu: str, stall_rows: pd.DataF
     return sorted(out, key=lambda c: order[c["status"]])
 
 
+def _blocks(h: pd.DataFrame) -> list[str]:
+    return sorted({c.split("/")[1] for c in h.columns if c.startswith("health/block_")})
+
+
+def _train_rows(t: pd.DataFrame, *, width: int) -> Rows:
+    return [
+        {
+            "step": int(g.index.max()),
+            "loss": sig(g["train/loss"].mean()),
+            "loss_max": sig(g["train/loss"].max()),
+            "grad_norm": sig(g["train/grad_norm"].mean()),
+            "grad_norm_max": sig(g["train/grad_norm"].max()),
+            "lr": sig(g["train/lr"].mean()),
+            "tokens_per_s": sig(g["train/tokens_per_s"].median()),
+        }
+        for _, g in t.groupby((t.index - 1) // width)
+    ]
+
+
+def _system_rows(s: pd.DataFrame) -> Rows:
+    s5 = s.assign(bin=(s["_runtime"] // 300).astype(int))
+    return [
+        {
+            "hours": sig(g["_runtime"].mean() / 3600, 4),
+            "gpu_util": sig(g["system.gpu.0.gpu"].mean(), 3),
+            "gpu_temp_c": sig(g["system.gpu.0.temp"].max(), 3),
+            "gpu_power_w": sig(g["system.gpu.0.powerWatts"].mean(), 4),
+            "sm_clock_mhz": sig(g["system.gpu.0.smClock"].median(), 4),
+            "proc_rss_gb": sig(g["system.proc.memory.rssMB"].mean() / 1024, 4),
+            "host_mem_pct": sig(g["system.memory_percent"].mean(), 3),
+        }
+        for _, g in s5.groupby("bin")
+    ]
+
+
+def _depth_rows(h: pd.DataFrame, steps: list[int]) -> Rows:
+    return [
+        {"step": x, "block": int(b.split("_")[1]), **{m: sig(h.loc[x, f"health/{b}/{m}"]) for m in HEALTH_METRICS}}
+        for x in steps
+        for b in _blocks(h)
+    ]
+
+
+def _scan_rows(h: pd.DataFrame, t: pd.DataFrame, *, warmup_end: int) -> tuple[dict[str, pd.Series], Rows, Rows, Rows]:
+    """The anomaly scan over every health and scanned train series: (series, flagged, families, sparkline rows)."""
+    series = {
+        c: h[c].astype(float) for c in h.columns if c.startswith("health/block_") or c == "health/final_norm_output"
+    }
+    series |= {c: t[c].astype(float) for c in SCANNED_TRAIN}
+    flagged, families = scan(series, t["train/lr"], warmup_end=warmup_end)
+    spark: Rows = []
+    for fam in (f["family"] for f in families):
+        for name in (n for n in series if _family(n) == fam):
+            sr = series[name].loc[warmup_end:].dropna()
+            blk = int(name.split("/")[1].split("_")[1]) if name.startswith("health/block_") else -1
+            spark += [
+                {"family": fam, "block": blk, "step": int(k), "value": sig(x, 4)}
+                for k, x in thin(sr, points=60).items()
+            ]
+    return (
+        series,
+        flagged,
+        families or [{"family": None, "verdict": "none flagged"}],
+        spark or [{"family": None, "block": None, "step": None, "value": None}],
+    )
+
+
+def _useful_mfu(step_s: float, *, positions: int, params: int, share: float, peak_tflops: float) -> tuple[float, float]:
+    """(FLOP utilization, utilization counting real tokens only) for one optimizer step of ``positions``."""
+    mfu = 6 * params * positions / step_s / 1e12 / peak_tflops
+    return mfu, mfu * share
+
+
+def _sft(sft: SftRuns) -> dict[str, Rows]:
+    """The SFT datasets: the new SFT run's health, and its validation loss beside the old run's SFT."""
+    cfg, tr = sft.config, sft.config["train"]
+    peak = PEAK_TFLOPS[sft.gpu]
+    if PEAK_TFLOPS[sft.old_gpu] != peak:
+        raise ValueError(f"old SFT on {sft.old_gpu}, new on {sft.gpu}: utilizations would not compare")
+    hist = sft.history
+    t, v, h = _by_step(hist, "train/loss"), _by_step(hist, SFT_VAL), _by_step(hist, "health/block_00/grad_norm")
+    if not np.isfinite(t["train/loss"]).all() or not np.isfinite(t["train/grad_norm"]).all():
+        raise ValueError("the SFT run logged a non-finite loss or gradient norm")
+    s = sft.system.sort_values("_runtime")
+    old = sft.old_history
+    ot = old[old["loss"].notna()].set_index("_step").sort_index()
+    ov = old[old["val_loss"].notna()].set_index("_step")["val_loss"].sort_index()
+    positions = int(tr["micro_batches"]) * int(tr["rows_per_micro_batch"]) * int(tr["seq_len"])
+    params = non_embedding_parameters(cfg["model"])
+    val_every = int(pd.Series(v.index).diff().median())
+    share = float(t["train/real_token_share"].mean())
+    train_ma = t["train/loss"].rolling(100).mean()
+    out: dict[str, Rows] = {}
+
+    out["sft_train"] = _train_rows(t, width=10)
+    out["sft_val"] = [
+        {"step": int(k), "val": sig(r[SFT_VAL]), "train_ma100": sig(train_ma.get(k))} for k, r in v.iterrows()
+    ]
+    out["sft_compare_val"] = [
+        {"run": "old", "step": int(k), "real_tokens_b": sig(k * positions * OLD_SFT_FILL / 1e9, 4), "val_loss": sig(x)}
+        for k, x in ov.items()
+    ] + [
+        {"run": "new", "step": int(k), "real_tokens_b": sig(k * positions * share / 1e9, 4), "val_loss": sig(x)}
+        for k, x in v[SFT_VAL].items()
+    ]
+    out["sft_system"] = _system_rows(s)
+    stall_rows = stalls(t["_runtime"], val_every=val_every)
+    out["sft_checks"] = _checks((t, v, h, s), cfg, sft.gpu, stall_rows, val_col=SFT_VAL, warmup_end=SFT_WARMUP_END)
+    probes = [int(x) for x in h.index]
+    out["sft_depth_profile"] = _depth_rows(h, sorted({probes[0], probes[len(probes) // 2], probes[-1]}))
+    series, flagged, out["sft_anomalies"], out["sft_anomaly_series"] = _scan_rows(h, t, warmup_end=SFT_WARMUP_END)
+
+    new_step_s = float(t["_runtime"].diff().median())
+    old_step_s = float(ot["_runtime"].diff().median())
+    new_mfu, new_useful = _useful_mfu(new_step_s, positions=positions, params=params, share=share, peak_tflops=peak)
+    old_mfu, old_useful = _useful_mfu(
+        old_step_s, positions=positions, params=params, share=OLD_SFT_FILL, peak_tflops=peak
+    )
+    rate = float(cfg["dollars_per_hour"])
+    old_hours = float(ot["_runtime"].max()) / 3600
+    old_last = int(max(ot.index.max(), ov.index.max()))  # its last validation follows its last logged train step
+    statuses = [c["status"] for c in out["sft_checks"]]
+    last_step = int(t.index.max())
+    out["sft_summary"] = [
+        {
+            "step": last_step,
+            "steps_planned": int(tr["steps"]),
+            "val_final": sig(v[SFT_VAL].iloc[-1]),
+            "val_first": sig(v[SFT_VAL].iloc[0]),
+            "val_first_step": int(v.index[0]),
+            "train_loss_ma100": sig(train_ma.iloc[-1]),
+            "real_tokens_b": sig(last_step * positions * share / 1e9, 4),
+            "hours": sig(float(t["_runtime"].max()) / 3600, 4),
+            "spend_usd": sig(t["train/spend_usd"].iloc[-1], 4),
+            "step_s": sig(new_step_s, 4),
+            "mfu": sig(new_mfu, 3),
+            "useful_mfu": sig(new_useful, 3),
+            "old_steps": old_last,
+            "old_val_final": sig(ov.iloc[-1]),
+            "old_real_tokens_b": sig(old_last * positions * OLD_SFT_FILL / 1e9, 4),
+            "old_hours": sig(old_hours, 4),
+            "old_usd_at_new_rate": sig(old_hours * rate, 4),
+            "old_step_s": sig(old_step_s, 4),
+            "old_mfu": sig(old_mfu, 3),
+            "old_useful_mfu": sig(old_useful, 3),
+            "problems": statuses.count("problem"),
+            "watches": statuses.count("watch"),
+            "oks": statuses.count("ok"),
+            "scanned": len(series),
+            "flagged": len(flagged),
+            "snapshot": dt.datetime.fromtimestamp(float(hist["_timestamp"].max()), dt.UTC).isoformat(
+                timespec="seconds"
+            ),
+        }
+    ]
+    return out
+
+
 def build(runs: Runs) -> dict[str, Rows]:
     """Every dataset the page reads, as rows of plain JSON values."""
     cfg, tr = runs.new_config, runs.new_config["train"]
@@ -701,18 +934,7 @@ def build(runs: Runs) -> dict[str, Rows]:
     out: dict[str, Rows] = {}
 
     # ---- new run series
-    out["train"] = [
-        {
-            "step": int(g.index.max()),
-            "loss": sig(g["train/loss"].mean()),
-            "loss_max": sig(g["train/loss"].max()),
-            "grad_norm": sig(g["train/grad_norm"].mean()),
-            "grad_norm_max": sig(g["train/grad_norm"].max()),
-            "lr": sig(g["train/lr"].mean()),
-            "tokens_per_s": sig(g["train/tokens_per_s"].median()),
-        }
-        for _, g in t.groupby((t.index - 1) // 25)
-    ]
+    out["train"] = _train_rows(t, width=25)
     out["val"] = [
         {
             "step": int(k),
@@ -722,7 +944,7 @@ def build(runs: Runs) -> dict[str, Rows]:
         }
         for k, r in v.iterrows()
     ]
-    blocks = sorted({c.split("/")[1] for c in h.columns if c.startswith("health/block_")})
+    blocks = _blocks(h)
     out["health"] = [
         {
             "step": int(k),
@@ -735,25 +957,15 @@ def build(runs: Runs) -> dict[str, Rows]:
     out["final_norm"] = [
         {"step": int(k), "final_norm_output": sig(x)} for k, x in h["health/final_norm_output"].items()
     ]
-    s5 = s.assign(bin=(s["_runtime"] // 300).astype(int))
-    out["system"] = [
-        {
-            "hours": sig(g["_runtime"].mean() / 3600, 4),
-            "gpu_util": sig(g["system.gpu.0.gpu"].mean(), 3),
-            "gpu_temp_c": sig(g["system.gpu.0.temp"].max(), 3),
-            "gpu_power_w": sig(g["system.gpu.0.powerWatts"].mean(), 4),
-            "sm_clock_mhz": sig(g["system.gpu.0.smClock"].median(), 4),
-            "proc_rss_gb": sig(g["system.proc.memory.rssMB"].mean() / 1024, 4),
-            "host_mem_pct": sig(g["system.memory_percent"].mean(), 3),
-        }
-        for _, g in s5.groupby("bin")
-    ]
+    out["system"] = _system_rows(s)
     stall_rows = stalls(t["_runtime"], val_every=val_every)
     out["stalls"] = [
         {"step": int(r.step), "gap_s": sig(r.gap_s, 4), "with_validation": bool(r.with_validation)}
         for r in stall_rows.itertuples()
     ]
-    out["checks"] = _checks(p, cfg, runs.new_gpu, stall_rows)
+    out["checks"] = _checks(
+        (t, v, h, s), cfg, runs.new_gpu, stall_rows, val_col="val/packed_loss", warmup_end=WARMUP_END
+    )
 
     # ---- old vs new validation
     new_op = v["val/old_protocol_loss"]
@@ -862,27 +1074,8 @@ def build(runs: Runs) -> dict[str, Rows]:
 
     # ---- depth profile and scan
     pick = [x for x in (500, 2000, 5000, 10000) if x in h.index and x < int(h.index.max())] + [int(h.index.max())]
-    out["depth_profile"] = [
-        {"step": x, "block": int(b.split("_")[1]), **{m: sig(h.loc[x, f"health/{b}/{m}"]) for m in HEALTH_METRICS}}
-        for x in pick
-        for b in blocks
-    ]
-    series = {
-        c: h[c].astype(float) for c in h.columns if c.startswith("health/block_") or c == "health/final_norm_output"
-    }
-    series |= {c: t[c].astype(float) for c in SCANNED_TRAIN}
-    flagged, families = scan(series, t["train/lr"], warmup_end=WARMUP_END)
-    out["anomalies"] = families or [{"family": None, "verdict": "none flagged"}]
-    spark: Rows = []
-    for fam in (f["family"] for f in families):
-        for name in (n for n in series if _family(n) == fam):
-            sr = series[name].loc[WARMUP_END:].dropna()
-            blk = int(name.split("/")[1].split("_")[1]) if name.startswith("health/block_") else -1
-            spark += [
-                {"family": fam, "block": blk, "step": int(k), "value": sig(x, 4)}
-                for k, x in thin(sr, points=60).items()
-            ]
-    out["anomaly_series"] = spark or [{"family": None, "block": None, "step": None, "value": None}]
+    out["depth_profile"] = _depth_rows(h, pick)
+    series, flagged, out["anomalies"], out["anomaly_series"] = _scan_rows(h, t, warmup_end=WARMUP_END)
 
     # ---- one-row summaries
     gap_mean = float(t["_runtime"].diff().iloc[-2000:].mean())
@@ -941,11 +1134,12 @@ def build(runs: Runs) -> dict[str, Rows]:
             "new_stall_share": sig(stall_share, 3),
             "scanned": len(series),
             "flagged": len(flagged),
-            "families_watch": sum(1 for f in families if f["verdict"].startswith("watch")),
-            "families_flagged": len(families),
+            "families_watch": sum(1 for f in out["anomalies"] if str(f["verdict"]).startswith("watch")),
+            "families_flagged": sum(1 for f in out["anomalies"] if f["family"] is not None),
             "snapshot": snapshot,
         }
     ]
+    out |= _sft(runs.sft)
     missing = set(DATASETS) - set(out)
     if missing:
         raise AssertionError(f"build made no rows for {sorted(missing)}")
@@ -972,7 +1166,7 @@ def dataset_documents(blobs: Mapping[str, str], *, updated_at: str) -> dict[str,
 # ---------------------------------------------------------------------------------------------------- I/O
 
 
-def _fetch(run_path: str, directory: Path) -> None:
+def _fetch(run_path: str, sft_path: str, directory: Path) -> None:
     import wandb  # only fetch needs it
 
     api = wandb.Api(timeout=120)
@@ -998,8 +1192,24 @@ def _fetch(run_path: str, directory: Path) -> None:
     if len(set(gpus)) != 1:
         raise ValueError(f"the old run's segments ran on different GPUs: {gpus}")
     manifest["old_gpu"] = gpus[0]
+    sft = api.run(sft_path)
+    sft.history(samples=1_000_000, pandas=True).to_parquet(directory / "sft_history.parquet")
+    sft.history(stream="system", samples=1_000_000, pandas=True).to_parquet(directory / "sft_system.parquet")
+    old_sft = api.run(OLD_SFT_RUN)
+    old_sft.history(samples=1_000_000, pandas=True).to_parquet(directory / "old_sft.parquet")
+    manifest |= {
+        "sft": sft_path,
+        "sft_config": dict(sft.config),
+        "sft_gpu": (sft.metadata or {}).get("gpu"),
+        "sft_state": sft.state,
+        "old_sft": OLD_SFT_RUN,
+        "old_sft_gpu": (old_sft.metadata or {}).get("gpu"),
+    }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
-    print(f"fetched {run_path} ({new.state}) and {len(old_ids)} old segments into {directory}")
+    print(
+        f"fetched {run_path} ({new.state}), {len(old_ids)} old segments, SFT {sft_path} ({sft.state}) and old SFT "
+        f"{OLD_SFT_RUN} into {directory}"
+    )
 
 
 def _load(directory: Path) -> tuple[Runs, dict[str, Any]]:
@@ -1011,6 +1221,14 @@ def _load(directory: Path) -> tuple[Runs, dict[str, Any]]:
         new_gpu=manifest["new_gpu"],
         old_segments=[pd.read_parquet(directory / f"old_{i}.parquet") for i in range(len(manifest["old"]))],
         old_gpu=manifest["old_gpu"],
+        sft=SftRuns(
+            history=pd.read_parquet(directory / "sft_history.parquet"),
+            system=pd.read_parquet(directory / "sft_system.parquet"),
+            config=manifest["sft_config"],
+            gpu=manifest["sft_gpu"],
+            old_history=pd.read_parquet(directory / "old_sft.parquet"),
+            old_gpu=manifest["old_sft_gpu"],
+        ),
     )
     return runs, manifest
 
@@ -1023,9 +1241,10 @@ def _build(directory: Path) -> None:
     code = Path(__file__).read_text()
     snapshot = data["summary"][0]["snapshot"]
     for name, rows in data.items():
+        sft_set = name.startswith("sft_")
         meta = [
-            {"label": "New run", "value": manifest["new"]},
-            {"label": "Old run", "value": " + ".join(manifest["old"])},
+            {"label": "New run", "value": manifest["sft"] if sft_set else manifest["new"]},
+            {"label": "Old run", "value": manifest["old_sft"] if sft_set else " + ".join(manifest["old"])},
             {"label": "Rows", "value": DATASETS[name][2]},
             {"label": "Snapshot", "value": snapshot},
             {"label": "health_report.py", "value": code, "type": "code", "lang": "python"},
@@ -1034,7 +1253,9 @@ def _build(directory: Path) -> None:
     head = data["headline"][0]
     print(
         f"wrote {len(data)} datasets to {out}; run {manifest['new_state']} at step {head['step']}, "
-        f"checks {data['summary'][0]['problems']} problem / {data['summary'][0]['watches']} watch"
+        f"checks {data['summary'][0]['problems']} problem / {data['summary'][0]['watches']} watch; "
+        f"SFT {manifest['sft_state']} at step {data['sft_summary'][0]['step']}, "
+        f"checks {data['sft_summary'][0]['problems']} problem / {data['sft_summary'][0]['watches']} watch"
     )
 
 
@@ -1057,12 +1278,13 @@ def main(argv: list[str] | None = None) -> None:
         cmd = sub.add_parser(name)
         cmd.add_argument("--dir", type=Path, default=DEFAULT_DIR)
         if name == "fetch":
-            cmd.add_argument("--run", default=DEFAULT_RUN, help="the new run, entity/project/id")
+            cmd.add_argument("--run", default=DEFAULT_RUN, help="the new pretraining run, entity/project/id")
+            cmd.add_argument("--sft", default=DEFAULT_SFT_RUN, help="the new SFT run, entity/project/id")
         if name == "docs":
             cmd.add_argument("--blobs", type=Path, required=True, help='JSON object {dataset: "/_blob/..."}')
     args = parser.parse_args(argv)
     if args.command == "fetch":
-        _fetch(args.run, args.dir)
+        _fetch(args.run, args.sft, args.dir)
     elif args.command == "build":
         _build(args.dir)
     else:

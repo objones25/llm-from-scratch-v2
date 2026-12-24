@@ -1,5 +1,6 @@
 """Tests for scripts/health_report.py on small synthetic runs: no W&B, no network."""
 
+import dataclasses
 import importlib.util
 import json
 import math
@@ -131,6 +132,27 @@ def _system() -> pd.DataFrame:
     )
 
 
+SFT_CONFIG = {**CONFIG, "throughput_baseline": None, "train": {**CONFIG["train"], "stage": "sft", "warmup_steps": 50}}
+OLD_SFT_STEPS = 6000
+
+
+def _sft() -> "hr.SftRuns":
+    """The pretraining fixture relabelled as SFT: same steps, stalls and probes, validated on SmolTalk."""
+    hist = _new_history().drop(columns="val/old_protocol_loss").rename(columns={"val/packed_loss": "val/smoltalk_loss"})
+    steps = np.arange(1, OLD_SFT_STEPS + 1)
+    old = pd.DataFrame(
+        {
+            "_step": steps,
+            "_runtime": np.cumsum(np.full(OLD_SFT_STEPS, 4.5)),
+            "loss": 1.5 - 0.3 * steps / OLD_SFT_STEPS,
+            "grad_norm": np.full(OLD_SFT_STEPS, 0.4),
+            "lr": np.full(OLD_SFT_STEPS, 3e-5),
+            "val_loss": np.where(steps % VAL_EVERY == 0, 1.3 - 0.2 * steps / OLD_SFT_STEPS, np.nan),
+        }
+    )
+    return hr.SftRuns(history=hist, system=_system(), config=SFT_CONFIG, gpu=GPU, old_history=old, old_gpu=GPU)
+
+
 @pytest.fixture(scope="module")
 def runs() -> "hr.Runs":
     return hr.Runs(
@@ -140,6 +162,7 @@ def runs() -> "hr.Runs":
         new_gpu=GPU,
         old_segments=_old_segments(),
         old_gpu=GPU,
+        sft=_sft(),
     )
 
 
@@ -240,14 +263,7 @@ def test_build_finds_the_checkpoint_stall_problem(built: dict[str, list[dict[str
 
 
 def test_build_reports_no_stall_problem_without_stalls(runs: "hr.Runs") -> None:
-    quiet = hr.Runs(
-        new_history=_new_history(stall_s=0.0),
-        new_system=runs.new_system,
-        new_config=CONFIG,
-        new_gpu=GPU,
-        old_segments=runs.old_segments,
-        old_gpu=GPU,
-    )
+    quiet = dataclasses.replace(runs, new_history=_new_history(stall_s=0.0))
     stall = next(c for c in hr.build(quiet)["checks"] if c["check"] == "Stall every 100 steps")
     assert stall["status"] == "ok"
 
@@ -268,14 +284,7 @@ def test_build_headline_compares_at_the_last_validation_step(built: dict[str, li
 
 
 def test_build_refuses_an_unknown_gpu(runs: "hr.Runs") -> None:
-    odd = hr.Runs(
-        new_history=runs.new_history,
-        new_system=runs.new_system,
-        new_config=CONFIG,
-        new_gpu="Tesla T4",
-        old_segments=runs.old_segments,
-        old_gpu=GPU,
-    )
+    odd = dataclasses.replace(runs, new_gpu="Tesla T4")
     with pytest.raises(KeyError, match="Tesla T4"):
         hr.build(odd)
 
@@ -332,3 +341,36 @@ def test_finished_run_still_has_a_backtest(built: dict[str, list[dict[str, objec
     head = built["headline"][0]
     assert head["forecast_horizon"] == 0
     assert head["backtest_horizon"] == hr.FINISHED_BACKTEST_HORIZON
+
+
+# ---------------------------------------------------------------- SFT
+
+
+def test_sft_checks_judge_the_chat_validation_loss(built: dict[str, list[dict[str, object]]]) -> None:
+    checks = {c["check"]: c for c in built["sft_checks"]}
+    assert "val/smoltalk_loss" in str(checks["Validation still improving"]["rule"])
+    assert "Throughput" not in checks  # no smoke-run baseline for SFT
+    assert checks["Stall every 100 steps"]["status"] == "problem"
+
+
+def test_sft_compares_old_and_new_by_real_tokens(built: dict[str, list[dict[str, object]]]) -> None:
+    positions = 8 * 32 * 2048
+    rows = built["sft_compare_val"]
+    old = [r for r in rows if r["run"] == "old"]
+    new = [r for r in rows if r["run"] == "new"]
+    assert [r["step"] for r in old] == list(range(VAL_EVERY, OLD_SFT_STEPS + 1, VAL_EVERY))
+    assert [r["step"] for r in new] == list(range(VAL_EVERY, STEPS + 1, VAL_EVERY))
+    assert old[0]["real_tokens_b"] == pytest.approx(
+        VAL_EVERY * positions * hr.OLD_SFT_FILL / 1e9, rel=1e-3
+    )  # rounded to 4 figures
+    assert new[0]["real_tokens_b"] == pytest.approx(VAL_EVERY * positions / 1e9, rel=1e-3)
+
+
+def test_sft_summary_gives_both_runs_final_numbers(built: dict[str, list[dict[str, object]]]) -> None:
+    row = built["sft_summary"][0]
+    assert row["step"] == STEPS
+    assert row["val_final"] == pytest.approx(float(_val_curve(np.array([STEPS]), 0.0)[0]), rel=1e-4)
+    assert row["old_val_final"] == pytest.approx(1.1, rel=1e-4)
+    assert row["old_steps"] == OLD_SFT_STEPS
+    assert row["old_useful_mfu"] == pytest.approx(row["old_mfu"] * hr.OLD_SFT_FILL, rel=1e-2)
+    assert row["problems"] >= 1
