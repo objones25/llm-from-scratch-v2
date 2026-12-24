@@ -31,6 +31,7 @@ import pandas as pd
 __all__ = [
     "DATASETS",
     "Runs",
+    "backtest",
     "build",
     "cross_step",
     "dataset_documents",
@@ -55,6 +56,7 @@ OLD_FILL = 0.3905  # docs/old-model.md: mean fill of the old rows, measured with
 # Dense BF16 tensor peak, TFLOP/s. nvidia.com/en-us/data-center/h100 lists 1,979 for H100 SXM with sparsity.
 PEAK_TFLOPS = {"NVIDIA H100 80GB HBM3": 1979 / 2}
 GPU_MEMORY_GB = {"NVIDIA H100 80GB HBM3": 80.0}
+FINISHED_BACKTEST_HORIZON = 1000  # once a run ends: the horizon of its last mid-run forecasts, from step 17,500
 BACKTEST_FIRST = 4000  # earlier forecasts span the steep part of the curve and say little about the end
 WARMUP_END = 2000  # loss, clipping and the scan settle after this step
 STALL_FACTOR = 3.0  # a gap over this many median steps is a stall
@@ -259,6 +261,27 @@ def forecast(new: pd.Series, old: pd.Series, *, at: int, horizon: int) -> tuple[
             raise ValueError(f"forecast from {at} over {horizon} needs the {name} run at step {step}")
     ratio = float((new[at - horizon] - new[at]) / (old[at - horizon] - old[at]))
     return float(new[at] - ratio * (old[at] - old[at + horizon])), ratio
+
+
+def backtest(new: pd.Series, old: pd.Series, *, horizon: int, first: int, val_every: int) -> Rows:
+    """``forecast`` run from every validation step from ``first`` on (and at least ``horizon`` in) that has a
+    known answer ``horizon`` steps later, with its error against that answer."""
+    last = int(new.index.max())
+    rows: Rows = []
+    for at in range(max(first, horizon + val_every), last - horizon + 1, val_every):
+        pred, ratio = forecast(new, old, at=at, horizon=horizon)
+        actual = float(new[at + horizon])
+        rows.append(
+            {
+                "from_step": at,
+                "to_step": at + horizon,
+                "predicted": sig(pred),
+                "actual": sig(actual),
+                "error": sig(pred - actual, 3),
+                "ratio": sig(ratio, 3),
+            }
+        )
+    return rows
 
 
 def loss_spikes(loss: pd.Series, *, window: int = 201, sds: float = 8.0) -> list[int]:
@@ -754,20 +777,8 @@ def build(runs: Runs) -> dict[str, Rows]:
     # ---- forecast, backtested
     last_val = int(new_op.index.max())
     horizon = steps_planned - last_val
-    back: Rows = []
-    if horizon > 0:
-        for at in range(max(BACKTEST_FIRST, horizon + val_every), last_val - horizon + 1, val_every):
-            pred, ratio = forecast(new_op, ov, at=at, horizon=horizon)
-            back.append(
-                {
-                    "from_step": at,
-                    "to_step": at + horizon,
-                    "predicted": sig(pred),
-                    "actual": sig(new_op[at + horizon]),
-                    "error": sig(pred - new_op[at + horizon], 3),
-                    "ratio": sig(ratio, 3),
-                }
-            )
+    back_horizon = horizon if horizon > 0 else FINISHED_BACKTEST_HORIZON
+    back = backtest(new_op, ov, horizon=back_horizon, first=BACKTEST_FIRST, val_every=val_every)
     errors = np.array([b["error"] for b in back], dtype=float)
     rmse = float(np.sqrt((errors**2).mean())) if len(back) else math.nan
     if horizon > 0:
@@ -914,6 +925,7 @@ def build(runs: Runs) -> dict[str, Rows]:
             "forecast_low": sig(final_pred - 2 * rmse) if horizon > 0 else sig(final_pred),
             "forecast_high": sig(final_pred + 2 * rmse) if horizon > 0 else sig(final_pred),
             "forecast_horizon": horizon,
+            "backtest_horizon": back_horizon,
             "forecast_gain": sig(final_pred - old_final),
             "backtest_rmse": sig(rmse, 3),
             "backtest_max_error": sig(np.abs(errors).max(), 3) if len(back) else None,

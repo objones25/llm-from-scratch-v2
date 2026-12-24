@@ -73,8 +73,8 @@
 <div class="th-page">
   <header id="overview">
     <h1 class="th-title">Packed-data rerun: health and old vs new</h1>
-    <p class="th-sub">New run: W&amp;B objones25/llm-from-scratch-v2/4604b39f, still running. Old run: objones25/llm-training/phkm0o6l, resumed as n1n3wbq5. Same 479M model, steps, batch and schedule, both on one H100 SXM. Snapshot <span data-draw="snapshot" data-source="headline" data-field="snapshot" data-row="0" class="dash-skeleton">—</span>.</p>
-    <p class="th-lede">At step <b data-draw="h_lastval" data-source="headline" data-field="last_val_step" data-row="0" class="dash-skeleton">—</b> the new model's validation loss on the old protocol is <b data-draw="h_new" data-source="headline" data-field="new_old_protocol" data-row="0" class="dash-skeleton">—</b>, a difference of <b data-draw="h_diff" data-source="headline" data-field="difference_now" data-row="0" class="dash-skeleton">—</b> from the old run at the same step. It passed the old run's final loss of <b data-draw="h_oldfinal" data-source="headline" data-field="old_final" data-row="0" class="dash-skeleton">—</b> at step <b data-draw="h_cross" data-source="headline" data-field="cross_step" data-row="0" class="dash-skeleton">—</b>, and is forecast to finish at <b data-draw="h_fc" data-source="headline" data-field="forecast_final" data-row="0" class="dash-skeleton">—</b>.</p>
+    <p class="th-sub">New run: W&amp;B objones25/llm-from-scratch-v2/4604b39f, finished at step 18,500. Old run: objones25/llm-training/phkm0o6l, resumed as n1n3wbq5. Same 479M model, steps, batch and schedule, both on one H100 SXM. Snapshot <span data-draw="snapshot" data-source="headline" data-field="snapshot" data-row="0" class="dash-skeleton">—</span>.</p>
+    <p class="th-lede">At step <b data-draw="h_lastval" data-source="headline" data-field="last_val_step" data-row="0" class="dash-skeleton">—</b> the new model's validation loss on the old protocol is <b data-draw="h_new" data-source="headline" data-field="new_old_protocol" data-row="0" class="dash-skeleton">—</b>, a difference of <b data-draw="h_diff" data-source="headline" data-field="difference_now" data-row="0" class="dash-skeleton">—</b> from the old run at the same step. It passed the old run's final loss of <b data-draw="h_oldfinal" data-source="headline" data-field="old_final" data-row="0" class="dash-skeleton">—</b> at step <b data-draw="h_cross" data-source="headline" data-field="cross_step" data-row="0" class="dash-skeleton">—</b>. The forecast made from step <b data-draw="h_fcfrom" data-source="backtest" data-field="from_step" class="dash-skeleton">—</b> said <b data-draw="h_fcpred" data-source="backtest" data-field="predicted" class="dash-skeleton">—</b>, off by <b data-draw="h_fcerr" data-source="backtest" data-field="error" class="dash-skeleton">—</b>.</p>
     <p class="th-lede">Per real token the comparison looks different: when the new run had seen the old run's whole <b data-draw="h_oldtok" data-source="headline" data-field="old_total_real_tokens_b" data-row="0" class="dash-skeleton">—</b>B real tokens, its loss was <b data-draw="h_eqtok" data-source="headline" data-field="new_at_equal_tokens" data-row="0" class="dash-skeleton">—</b>. Compare it with the old run's final loss above; that view is confounded (see the notes beside the chart).</p>
     <p class="th-lede">Health checks: <b data-draw="h_prob" data-source="summary" data-field="problems" data-row="0" class="dash-skeleton">—</b> problem, <b data-draw="h_watch" data-source="summary" data-field="watches" data-row="0" class="dash-skeleton">—</b> to watch, <b data-draw="h_ok" data-source="summary" data-field="oks" data-row="0" class="dash-skeleton">—</b> passing; the worst is <b data-draw="h_worst" data-source="checks" data-field="check" data-row="0" class="dash-skeleton">—</b>. Checkpoint and validation stalls take <b data-draw="h_stall" data-source="headline" data-field="new_stall_share" data-row="0" class="dash-skeleton">—</b> of wall time. An automatic scan of <b data-draw="h_scanned" data-source="headline" data-field="scanned" data-row="0" class="dash-skeleton">—</b> series flagged <b data-draw="h_fams" data-source="headline" data-field="families_flagged" data-row="0" class="dash-skeleton">—</b> metric families, <b data-draw="h_famwatch" data-source="headline" data-field="families_watch" data-row="0" class="dash-skeleton">—</b> of them moving in a risky direction.</p>
   </header>
@@ -90,9 +90,9 @@
       <div class="th-tile-sub">old-protocol validation loss, step <span data-draw="t_diffstep" data-source="headline" data-field="last_val_step" data-row="0">—</span></div>
     </div>
     <div class="th-card" id="tile-forecast" data-embeddable>
-      <div class="th-tile-label">Forecast final loss, step 18,500</div>
+      <div class="th-tile-label">Final loss, step 18,500</div>
       <div class="th-tile-value"><span data-draw="t_fc" data-source="headline" data-field="forecast_final" data-row="0" class="dash-skeleton">—</span></div>
-      <div class="th-tile-sub"><span data-draw="t_fclo" data-source="headline" data-field="forecast_low" data-row="0">—</span> to <span data-draw="t_fchi" data-source="headline" data-field="forecast_high" data-row="0">—</span>; old run ended at <span data-draw="t_oldfinal" data-source="headline" data-field="old_final" data-row="0">—</span></div>
+      <div class="th-tile-sub">forecast <span data-draw="t_fcpred" data-source="backtest" data-field="predicted">—</span> from step <span data-draw="t_fcfrom" data-source="backtest" data-field="from_step">—</span>; old run ended at <span data-draw="t_oldfinal" data-source="headline" data-field="old_final" data-row="0">—</span></div>
     </div>
     <div class="th-card" id="tile-cross" data-embeddable>
       <div class="th-tile-label">Matched the old final loss at</div>
@@ -107,7 +107,7 @@
     <div class="th-card" id="tile-progress" data-embeddable>
       <div class="th-tile-label">Progress</div>
       <div class="th-tile-value"><span data-draw="t_step" data-source="headline" data-field="step" data-row="0" class="dash-skeleton">—</span></div>
-      <div class="th-tile-sub">of <span data-draw="t_planned" data-source="headline" data-field="steps_planned" data-row="0">—</span> steps; spend <span data-draw="t_spend" data-source="summary" data-field="spend_usd" data-row="0">—</span>, about <span data-draw="t_spendproj" data-source="summary" data-field="spend_projected_usd" data-row="0">—</span> at the end</div>
+      <div class="th-tile-sub">of <span data-draw="t_planned" data-source="headline" data-field="steps_planned" data-row="0">—</span> steps; spend <span data-draw="t_spend" data-source="summary" data-field="spend_usd" data-row="0">—</span> (W&amp;B train/spend_usd)</div>
     </div>
   </div>
 
@@ -122,7 +122,7 @@
             <button type="button" data-xaxis="tokens" aria-pressed="false">By real tokens seen</button>
           </span>
         </div>
-        <div class="th-legend"><span data-sw="1">old run</span><span data-sw="0">new run, old protocol</span><span class="dash" data-sw="0">new run, packed validation</span><span class="band" data-sw="0">forecast to step 18,500</span></div>
+        <div class="th-legend"><span data-sw="1">old run</span><span data-sw="0">new run, old protocol</span><span class="dash" data-sw="0">new run, packed validation</span></div>
         <div class="th-chart tall" data-draw="versus" data-source="compare_val forecast headline"></div>
       </div>
       <div class="th-card" id="versus-notes" data-embeddable>
@@ -142,8 +142,8 @@
   </section>
 
   <section class="th-section" id="forecast">
-    <h2>Where it will finish</h2>
-    <p class="th-note">The old run used the same learning-rate schedule, so its curve says how much a drop shrinks from one stretch of steps to the next. The forecast takes the new run's drop over the last <span data-draw="fc_h1" data-source="headline" data-field="forecast_horizon" data-row="0">—</span> steps and scales it by the old run's ratio for the coming stretch. The band is ±2× the backtest RMSE.</p>
+    <h2>How good the forecast was</h2>
+    <p class="th-note">The old run used the same learning-rate schedule, so its curve says how much a drop shrinks from one stretch of steps to the next. Each forecast takes the new run's drop over the previous <span data-draw="fc_h1" data-source="headline" data-field="backtest_horizon" data-row="0">—</span> steps and scales it by the old run's ratio for the next stretch of the same length. Now that the run has finished, every forecast can be checked against what followed.</p>
     <div class="th-grid2">
       <div class="th-card" id="backtest-card" data-embeddable>
         <h3>Backtest: the same method run from earlier steps</h3>
@@ -233,7 +233,7 @@
       </div>
       <div class="th-card" id="finalnorm-card" data-embeddable>
         <h3>Final RMSNorm output size</h3>
-        <p class="th-note">Mean token norm after the last norm, before the output layer. Still rising, so logits keep sharpening.</p>
+        <p class="th-note">Mean token norm after the last norm, before the output layer. A rising size means sharper logits; the final-norm check gives the trend over the last 20 probes.</p>
         <div class="th-chart" data-draw="finalnorm" data-source="final_norm"></div>
       </div>
     </div>
@@ -477,7 +477,17 @@
   dash.draw("h_diff", one(H, "difference_now", signed));
   dash.draw("h_oldfinal", one(H, "old_final", (v) => fmt.loss(+v)));
   dash.draw("h_cross", one(H, "cross_step", (v) => fmt.int(Math.round(+v))));
-  dash.draw("h_fc", one(H, "forecast_final", (v) => fmt.loss(+v)));
+  const last = (id, field, f) => (el) => {
+    const d = dash.data(id);
+    el.classList.remove("dash-skeleton");
+    const r = d.status === "ok" ? d.data[d.data.length - 1] : null;
+    el.textContent = r && r[field] != null ? f(r[field]) : "—";
+  };
+  dash.draw("h_fcfrom", last("backtest", "from_step", (v) => fmt.int(+v)));
+  dash.draw("h_fcpred", last("backtest", "predicted", (v) => fmt.loss(+v)));
+  dash.draw("h_fcerr", last("backtest", "error", (v) => d3.format(".4f")(Math.abs(+v))));
+  dash.draw("t_fcpred", last("backtest", "predicted", (v) => fmt.loss(+v)));
+  dash.draw("t_fcfrom", last("backtest", "from_step", (v) => fmt.int(+v)));
   dash.draw("h_oldtok", one(H, "old_total_real_tokens_b", (v) => d3.format(".2f")(+v)));
   dash.draw("h_eqtok", one(H, "new_at_equal_tokens", (v) => fmt.loss(+v)));
   dash.draw("h_prob", one("summary", "problems", (v) => fmt.int(+v)));
@@ -491,8 +501,6 @@
   dash.draw("t_diff", one(H, "difference_now", signed));
   dash.draw("t_diffstep", one(H, "last_val_step", (v) => fmt.int(+v)));
   dash.draw("t_fc", one(H, "forecast_final", (v) => fmt.loss(+v)));
-  dash.draw("t_fclo", one(H, "forecast_low", (v) => fmt.loss(+v)));
-  dash.draw("t_fchi", one(H, "forecast_high", (v) => fmt.loss(+v)));
   dash.draw("t_oldfinal", one(H, "old_final", (v) => fmt.loss(+v)));
   dash.draw("t_cross", one(H, "cross_step", (v) => fmt.int(Math.round(+v))));
   dash.draw("t_crossshare", one(H, "cross_share", (v) => fmt.pct0(+v)));
@@ -501,11 +509,10 @@
   dash.draw("t_step", one(H, "step", (v) => fmt.int(+v)));
   dash.draw("t_planned", one(H, "steps_planned", (v) => fmt.int(+v)));
   dash.draw("t_spend", one("summary", "spend_usd", (v) => fmt.usd(+v)));
-  dash.draw("t_spendproj", one("summary", "spend_projected_usd", (v) => fmt.usd(+v)));
   dash.draw("bt_rmse", one(H, "backtest_rmse", (v) => d3.format(".4f")(+v)));
   dash.draw("bt_n", one(H, "backtest_n", (v) => fmt.int(+v)));
   dash.draw("bt_max", one(H, "backtest_max_error", (v) => d3.format(".4f")(+v)));
-  dash.draw("fc_h1", one(H, "forecast_horizon", (v) => fmt.int(+v)));
+  dash.draw("fc_h1", one(H, "backtest_horizon", (v) => fmt.int(+v)));
 
   dash.draw("checks", (tbody) => {
     const d = dash.data("checks");
