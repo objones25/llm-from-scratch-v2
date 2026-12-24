@@ -1129,3 +1129,61 @@ def test_sft_killed_between_file_writes_resumes_to_the_uninterrupted_bytes(
 
     assert resumed == whole
     assert _directory_bytes(crashed) == _directory_bytes(tmp_path / "whole")
+
+
+# --- Distillation data from the teacher's answers ---------------------------------------------------------------
+
+
+def _teacher_answers(folder: Path) -> None:
+    from packedlm.teacher import Prompt, write_chunk
+
+    wildchat = "ai2-adapt-dev/tulu_v3.9_wildchat_100k"
+    write_chunk(
+        folder,
+        0,
+        [Prompt("a", wildchat, "Why is the sky blue?"), Prompt("b", wildchat, "Name a colour.")],
+        [("Light scatters.", "stop", 4), ("Re", "length", 1024)],
+    )
+    write_chunk(folder, 1, [Prompt("c", wildchat, "Two plus two?")], [("Four.", "stop", 2)])
+
+
+def test_teacher_source_gives_kept_answers_as_one_turn_conversations_from_a_position(tmp_path: Path):
+    _teacher_answers(tmp_path)
+    source = prepare.teacher_source(tmp_path)
+
+    everything = list(source(SourcePosition(0, 0)))
+    resumed = list(source(SourcePosition(1, 0)))
+
+    assert [(c.position, c.messages) for c in everything] == [
+        (
+            SourcePosition(0, 0),
+            ({"role": "user", "content": "Why is the sky blue?"}, {"role": "assistant", "content": "Light scatters."}),
+        ),
+        (
+            SourcePosition(1, 0),
+            ({"role": "user", "content": "Two plus two?"}, {"role": "assistant", "content": "Four."}),
+        ),
+    ]
+    assert resumed == everything[1:]
+
+
+def test_prepare_distill_packs_the_teacher_answers_with_assistant_targets(tmp_path: Path):
+    _teacher_answers(tmp_path / "answers")
+
+    code = prepare.main(["distill", "--answers", str(tmp_path / "answers"), "--out", str(tmp_path / "out")])
+
+    assert code == 0
+    store = TokenStore(tmp_path / "out", verify_hashes=True)
+    assert store.manifest.kind == "sft"
+    assert store.manifest.n_tokens > 0
+    _, flags = store.window(0, store.manifest.n_tokens - 1)
+    assert 0 < int(flags.sum()) < store.manifest.n_tokens
+
+
+def test_prepare_distill_without_answers_fails_with_a_message(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    (tmp_path / "answers").mkdir()
+
+    code = prepare.main(["distill", "--answers", str(tmp_path / "answers"), "--out", str(tmp_path / "out")])
+
+    assert code == 1
+    assert "no answer chunks" in caplog.text
