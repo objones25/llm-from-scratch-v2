@@ -314,3 +314,21 @@ def test_thinning_keeps_the_biggest_jump() -> None:
 def test_scan_includes_the_final_norm(built: dict[str, list[dict[str, object]]]) -> None:
     # 2 blocks x 11 metrics + inactive_gate_share, plus final_norm_output and the 6 train series
     assert built["headline"][0]["scanned"] == N_BLOCKS * (len(hr.HEALTH_METRICS) + 1) + 1 + len(hr.SCANNED_TRAIN)
+
+
+def test_backtest_scores_each_forecast_against_what_followed() -> None:
+    steps = np.arange(500, 6001, 500)
+    old = pd.Series(3.0 - 0.1 * np.log(steps), index=steps)
+    new = old - 0.05
+    rows = hr.backtest(new, old, horizon=1000, first=2000, val_every=500)
+    assert [r["from_step"] for r in rows] == list(range(2000, 5001, 500))
+    assert rows[-1]["to_step"] == 6000
+    # parallel curves: the new run's drops equal the old run's, so every forecast is exact
+    assert all(r["error"] == pytest.approx(0.0, abs=1e-9) for r in rows)
+    assert all(r["ratio"] == pytest.approx(1.0) for r in rows)
+
+
+def test_finished_run_still_has_a_backtest(built: dict[str, list[dict[str, object]]]) -> None:
+    head = built["headline"][0]
+    assert head["forecast_horizon"] == 0
+    assert head["backtest_horizon"] == hr.FINISHED_BACKTEST_HORIZON
