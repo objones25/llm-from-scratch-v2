@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import html
 import json
 import math
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,9 +50,11 @@ __all__ = [
     "repeats_itself",
     "scan",
     "sig",
+    "site_page",
     "stalls",
     "story",
     "thin",
+    "write_site",
 ]
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1700,16 +1704,84 @@ def _docs(directory: Path, blobs_path: Path) -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------------ GitHub Pages
+
+SITE = REPO / "site"  # served by .github/workflows/pages.yml; dash.js and theme.css there are hand-written
+D3_URL = "https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"  # the artifact runtime also gives pages d3 v7
+SCRIPT_URL = "https://github.com/objones25/llm-from-scratch-v2/blob/{commit}/scripts/health_report.py"
+
+
+def site_page(
+    page: str, datasets: Mapping[str, tuple[str, str, str]], sources: Mapping[str, str], *, commit: str
+) -> str:
+    """The dashboard page as a standalone document, with a footer naming where every dataset came from."""
+    body = "\n".join(line for line in page.splitlines() if not line.startswith('<meta name="dash-'))
+    script = html.escape(SCRIPT_URL.format(commit=commit))
+    rows = "\n".join(
+        f'<tr><td><a href="data/{html.escape(name)}.json">{html.escape(title)}</a></td>'
+        f"<td>{html.escape(description)}</td><td>{html.escape(sources.get(name, ''))}</td></tr>"
+        for name, (title, description, _) in datasets.items()
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(DASHBOARD_TITLE)}</title>
+<link rel="stylesheet" href="theme.css">
+<script src="{D3_URL}"></script>
+<script src="dash.js"></script>
+</head>
+<body>
+<div id="dash-root">
+{body}
+<details class="site-sources">
+<summary>Where every number comes from</summary>
+<p>Each dataset below is a JSON file made by <a href="{script}">scripts/health_report.py</a> (commit <code>{commit[:12]}</code>) from the W&amp;B runs, evaluation files and billing records it names.</p>
+<table><thead><tr><th>Dataset</th><th>What it holds</th><th>Sources</th></tr></thead>
+<tbody>
+{rows}
+</tbody></table>
+</details>
+</div>
+</body>
+</html>
+"""
+
+
+def write_site(directory: Path, site: Path, *, commit: str) -> None:
+    """Copy every built dataset into site/data (without the embedded script) and write site/index.html."""
+    sets = DATASETS | BEHAVIOUR_DATASETS | STORY_DATASETS
+    out = directory / "out"
+    missing = [name for name in sets if not (out / f"{name}.json").exists()]
+    if missing:
+        raise FileNotFoundError(f"run build first; {out} lacks datasets: {', '.join(missing)}")
+    (site / "data").mkdir(parents=True, exist_ok=True)
+    sources = {}
+    for name in sets:
+        body = json.loads((out / f"{name}.json").read_text())
+        # The page links the script once instead; each file would otherwise carry its 80 KB of source.
+        body["meta"] = [m for m in body["meta"] if m.get("type") != "code"]
+        sources[name] = next((str(m["value"]) for m in body["meta"] if m["label"] == "Sources"), "")
+        (site / "data" / f"{name}.json").write_text(
+            json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        )
+    (site / "data" / "index.json").write_text(json.dumps(list(sets)))
+    (site / "index.html").write_text(site_page(PAGE.read_text(), sets, sources, commit=commit))
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("fetch", "build", "docs"):
+    for name in ("fetch", "build", "docs", "site"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--dir", type=Path, default=DEFAULT_DIR)
         if name == "fetch":
             cmd.add_argument("--run", default=DEFAULT_RUN, help="the new pretraining run, entity/project/id")
             cmd.add_argument("--sft", default=DEFAULT_SFT_RUN, help="the new SFT run, entity/project/id")
             cmd.add_argument("--distill", default=DEFAULT_DISTILL_RUN, help="the distill run, entity/project/id")
+        if name == "site":
+            cmd.add_argument("--out", type=Path, default=SITE, help="the folder GitHub Pages serves")
         if name == "docs":
             cmd.add_argument("--blobs", type=Path, required=True, help='JSON object {dataset: "/_blob/..."}')
     args = parser.parse_args(argv)
@@ -1717,6 +1789,12 @@ def main(argv: list[str] | None = None) -> None:
         _fetch(args.run, args.sft, args.dir, args.distill)
     elif args.command == "build":
         _build(args.dir)
+    elif args.command == "site":
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        write_site(args.dir, args.out, commit=commit)
+        print(f"wrote {args.out}/index.html and its datasets from commit {commit[:12]}")
     else:
         _docs(args.dir, args.blobs)
 

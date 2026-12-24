@@ -1,0 +1,72 @@
+/* Values for the tokens scripts/health_report.html uses. Series and status colors are the dataviz skill's
+   validated reference palette (references/palette.md), light and dark. */
+:root {
+  color-scheme: light;
+  --color-bg: #f9f9f9;
+  --color-panel: #ffffff;
+  --color-fg: #191919;
+  --color-fg-muted: #666666;
+  --color-border-line: rgba(11, 11, 11, 0.10);
+  --color-ok: #0aac23;
+  --color-warn: #f18a59;
+  --color-bad: #dc3c3d;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --series-5: #ee7fac; --series-6: #008a17; --series-7: #6a4ce2; --series-8: #ec4647;
+  --cds-text-secondary: #666666;
+  --cds-chart-grid: #e7e7e7;
+  --cds-chart-axis: #c2c2c2;
+  --cds-chart-reference: #9a9a9a;
+  --cds-chart-muted: #c2c2c2;
+  --cds-surface-popover: #ffffff;
+  --cds-border: rgba(11, 11, 11, 0.14);
+  --cds-shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.12);
+
+  --font-anthropic-sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-anthropic-serif: Georgia, "Times New Roman", serif;
+  --cds-font-size-caption: 12.5px;
+  --cds-font-size-body: 15px;
+  --cds-font-size-heading: 19px;
+  --cds-font-size-title: 28px;
+  --cds-font-weight-medium: 500;
+  --cds-gap-xs: 4px; --cds-gap-sm: 8px; --cds-gap-md: 16px; --cds-gap-lg: 24px; --cds-gap-xl: 40px;
+  --cds-pad-xs: 4px; --cds-pad-sm: 8px; --cds-pad-md: 12px; --cds-pad-lg: 16px; --cds-pad-xl: 24px;
+  --cds-radius: 8px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --color-bg: #0b0b0b;
+    --color-panel: #191919;
+    --color-fg: #efefef;
+    --color-fg-muted: #9c9c9c;
+    --color-border-line: rgba(255, 255, 255, 0.10);
+    --color-ok: #53c556;
+    --color-warn: #f18a59;
+    --color-bad: #eb6263;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --series-5: #e24d8b; --series-6: #0aac23; --series-7: #9887ef; --series-8: #eb6263;
+    --cds-text-secondary: #9c9c9c;
+    --cds-chart-grid: #303030;
+    --cds-chart-axis: #474747;
+    --cds-chart-reference: #6a6a6a;
+    --cds-chart-muted: #474747;
+    --cds-surface-popover: #222222;
+    --cds-border: rgba(255, 255, 255, 0.14);
+    --cds-shadow-popover: 0 4px 16px rgba(0, 0, 0, 0.5);
+  }
+}
+
+body { margin: 0; background: var(--color-bg); color: var(--color-fg); font-family: var(--font-anthropic-sans); font-size: var(--cds-font-size-body); line-height: 1.45; }
+#dash-root { max-width: 1440px; margin: 0 auto; padding: var(--cds-gap-lg) clamp(12px, 3vw, 32px) var(--cds-gap-xl); }
+a { color: var(--series-1); }
+
+.dash-select {
+  font: inherit; font-size: var(--cds-font-size-caption); color: var(--color-fg); background-color: var(--color-panel);
+  border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: 4px 8px; max-width: 100%;
+}
+.dash-skeleton { color: transparent !important; background: var(--color-border-line); border-radius: 4px; min-width: 3ch; display: inline-block; }
+
+.site-sources { margin-top: var(--cds-gap-xl); font-size: var(--cds-font-size-caption); color: var(--color-fg-muted); }
+.site-sources summary { cursor: pointer; }
+.site-sources table { border-collapse: collapse; width: 100%; margin-top: var(--cds-gap-sm); }
+.site-sources th, .site-sources td { text-align: left; vertical-align: top; padding: 4px 8px; border-bottom: 1px solid var(--color-border-line); }

@@ -651,3 +651,56 @@ def test_crosschecks_compare_the_evaluate_stage_with_the_training_logs(story_dir
     assert rescore["verdict"] == "agrees"
     assert checks["new base model, bf16 against fp32"]["difference"] == pytest.approx(0.00006)
     assert checks["old published checkpoint, old protocol"]["verdict"] == "not comparable"
+
+
+# --- the GitHub Pages copy ---------------------------------------------------------------------------------------
+
+
+def _built(tmp_path: Path, names: list[str]) -> Path:
+    out = tmp_path / "work" / "out"
+    out.mkdir(parents=True)
+    code = {"label": "health_report.py", "value": "print('x')", "type": "code", "lang": "python"}
+    [
+        (out / f"{n}.json").write_text(
+            json.dumps({"rows": [{"a": 1}], "meta": [{"label": "Sources", "value": "W&B x"}, code]})
+        )
+        for n in names
+    ]
+    return tmp_path / "work"
+
+
+def test_site_page_wraps_the_dashboard_page_and_lists_every_dataset_with_its_source() -> None:
+    page = '<meta name="dash-one-writer">\n<meta name="dash-form" content="dashboard">\n<div class="th-page">hi</div>'
+    sets = {"headline": ("Headline <numbers>", "What it is", "one row")}
+
+    html = hr.site_page(page, sets, {"headline": "W&B 4604b39f"}, commit="c" * 40)
+
+    assert html.startswith("<!DOCTYPE html>")
+    assert '<div id="dash-root">' in html
+    assert '<div class="th-page">hi</div>' in html
+    assert "dash-one-writer" not in html  # the artifact runtime's own markers mean nothing on Pages
+    assert "Headline &lt;numbers&gt;" in html  # titles are escaped
+    assert 'href="data/headline.json"' in html
+    assert "W&amp;B 4604b39f" in html
+    assert "scripts/health_report.py" in html
+    assert "c" * 40 in html
+
+
+def test_site_writes_each_dataset_without_the_embedded_script(tmp_path: Path) -> None:
+    names = list(hr.DATASETS | hr.BEHAVIOUR_DATASETS | hr.STORY_DATASETS)
+    work = _built(tmp_path, names)
+    site = tmp_path / "site"
+
+    hr.write_site(work, site, commit="c" * 40)
+
+    body = json.loads((site / "data" / "headline.json").read_text())
+    assert body == {"rows": [{"a": 1}], "meta": [{"label": "Sources", "value": "W&B x"}]}
+    assert sorted(json.loads((site / "data" / "index.json").read_text())) == sorted(names)
+    assert (site / "index.html").read_text().count('href="data/') == len(names)
+
+
+def test_site_refuses_a_build_missing_a_dataset(tmp_path: Path) -> None:
+    work = _built(tmp_path, ["headline"])
+
+    with pytest.raises(FileNotFoundError, match="checks"):
+        hr.write_site(work, tmp_path / "site", commit="c" * 40)
