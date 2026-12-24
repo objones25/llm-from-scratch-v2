@@ -477,3 +477,123 @@ pretrain_checkpoints() { # three checkpoints, the newest named by latest.json wi
   [ ! -e "$FAKE_STATE/sync_env.log" ]
   [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
 }
+
+@test "teacher installs and runs in its own locked environment, after sft, with src on PYTHONPATH" {
+  mkdir -p "$WORKSPACE/stages" && : >"$WORKSPACE/stages/sft.done"
+  pod_entry teacher
+  [ "$status" -eq 0 ]
+  grep -qF -- "sync --locked --project $PROJECT/teacher" "$FAKE_STATE/sync_calls.log"
+  grep -qF "UV_PROJECT_ENVIRONMENT=/root/teacher-venv" "$FAKE_STATE/sync_env.log"
+  [ "$(sed -n 1p "$FAKE_STATE/teacher_calls.log")" == "PYTHONPATH=$PROJECT/src UV_PROJECT_ENVIRONMENT=/root/teacher-venv check" ]
+  [[ $(sed -n 2p "$FAKE_STATE/teacher_calls.log") == *"generate --out $WORKSPACE/teacher --deadline-epoch "*" --comparison-prompts $PROJECT/artifacts/comparison_prompts.json" ]]
+  grep -qxF "$PROJECT/teacher" "$FAKE_STATE/run_projects.log"
+  [ ! -e "$FAKE_STATE/envcheck_calls.log" ]
+  [ -e "$WORKSPACE/stages/teacher.done" ]
+}
+
+@test "teacher passes the deadline with the margin already taken off" {
+  mkdir -p "$WORKSPACE/stages" && : >"$WORKSPACE/stages/sft.done"
+  pod_entry teacher
+  [ "$status" -eq 0 ]
+  [[ $(sed -n 2p "$FAKE_STATE/teacher_calls.log") == *"--deadline-epoch $((PACKEDLM_DEADLINE_EPOCH - 600)) "* ]]
+}
+
+@test "teacher before sft has finished fails and deletes the pod" {
+  pod_entry teacher
+  [ "$status" -eq 1 ]
+  [[ $output == *"comes after sft"* ]]
+  [ ! -e "$FAKE_STATE/teacher_calls.log" ]
+  [[ $(calls) == *"DELETE /v2/pods/pod-x"* ]]
+}
+
+@test "a teacher environment without CUDA fails before generating" {
+  mkdir -p "$WORKSPACE/stages" && : >"$WORKSPACE/stages/sft.done"
+  FAKE_TEACHER_FAIL=check pod_entry teacher
+  [ "$status" -eq 1 ]
+  [ "$(wc -l <"$FAKE_STATE/teacher_calls.log" | tr -d ' ')" -eq 1 ]
+  [ ! -e "$WORKSPACE/stages/teacher.done" ]
+}
+
+@test "distill packs the teacher answers once, then trains the sft way from the SFT weights under its own W&B name" {
+  mkdir -p "$WORKSPACE/stages" "$WORKSPACE/runs/sft/final" && : >"$WORKSPACE/stages/teacher.done" && : >"$WORKSPACE/runs/sft/final/model.safetensors"
+  pod_entry distill
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_STATE/prepare_calls.log")" == "distill --answers $WORKSPACE/teacher/answers --out $WORKSPACE/data/distill" ]
+  local call
+  call=$(cat "$FAKE_STATE/train_calls.log")
+  [[ $call == "sft --data $WORKSPACE/data/distill --checkpoints $WORKSPACE/runs/distill "* ]]
+  [[ $call == *"--init $WORKSPACE/runs/sft/final --wandb-name distill --wandb-tag distill"* ]]
+  [[ $call == *"--require-cuda"* ]]
+  [ -e "$WORKSPACE/data/distill.prepared" ]
+  [ -e "$WORKSPACE/stages/distill.done" ]
+}
+
+@test "distill without the teacher's answers or the SFT weights fails before training" {
+  pod_entry distill
+  [ "$status" -eq 1 ]
+  [[ $output == *"stages/teacher.done is missing"* ]]
+  mkdir -p "$WORKSPACE/stages" && : >"$WORKSPACE/stages/teacher.done"
+  pod_entry distill
+  [ "$status" -eq 1 ]
+  [[ $output == *"sft/final/model.safetensors is missing"* ]]
+  [ ! -e "$FAKE_STATE/train_calls.log" ]
+}
+
+compare_ready() {
+  mkdir -p "$WORKSPACE/stages" "$WORKSPACE/teacher" "$WORKSPACE/old-v1"
+  : >"$WORKSPACE/stages/distill.done"
+  : >"$WORKSPACE/teacher/comparison.json"
+  : >"$WORKSPACE/old-v1/model.safetensors"
+  printf '%s\n' 1e2c0c569025b34ba7a386dd7aafd6f749644a23 >"$WORKSPACE/old-v1/.revision"
+}
+
+@test "compare evaluates the distilled model, then traces old, sft and distill against the teacher's answers" {
+  compare_ready
+  pod_entry compare
+  [ "$status" -eq 0 ]
+  [ "$(cat "$FAKE_STATE/evaluate_calls.log")" == "--weights $WORKSPACE/runs/distill/final --out $WORKSPACE/eval/chat-distill.json --kind chat --validation $WORKSPACE/data/validation --prompts artifacts/comparison_prompts.json" ]
+  local name weights
+  for name in old sft distill; do
+    if [[ $name == old ]]; then weights=$WORKSPACE/old-v1; else weights=$WORKSPACE/runs/$name/final; fi
+    grep -qxF -- "--weights $weights --name $name --prompts artifacts/comparison_prompts.json --teacher $WORKSPACE/teacher/comparison.json --out $WORKSPACE/eval/compare-$name.json" "$FAKE_STATE/compare_calls.log"
+  done
+  [ "$(wc -l <"$FAKE_STATE/compare_calls.log" | tr -d ' ')" -eq 3 ]
+  [ -e "$WORKSPACE/stages/compare.done" ]
+}
+
+@test "a rerun of compare skips the outputs already on the volume" {
+  compare_ready
+  mkdir -p "$WORKSPACE/eval"
+  : >"$WORKSPACE/eval/chat-distill.json"
+  : >"$WORKSPACE/eval/compare-old.json"
+  pod_entry compare
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_STATE/evaluate_calls.log" ]
+  [ "$(cut -d' ' -f4 "$FAKE_STATE/compare_calls.log" | tr '\n' ' ')" == "sft distill " ]
+}
+
+@test "compare fails before any work without distill, the teacher's answers or verified old weights" {
+  pod_entry compare
+  [ "$status" -eq 1 ]
+  [[ $output == *"stages/distill.done is missing"* ]]
+  compare_ready
+  rm "$WORKSPACE/teacher/comparison.json"
+  pod_entry compare
+  [ "$status" -eq 1 ]
+  [[ $output == *"comparison.json is missing"* ]]
+  compare_ready
+  printf '%s\n' 0000000000000000000000000000000000000000 >"$WORKSPACE/old-v1/.revision"
+  pod_entry compare
+  [ "$status" -eq 1 ]
+  [[ $output == *"revision"* ]]
+  [ ! -e "$FAKE_STATE/evaluate_calls.log" ]
+  [ ! -e "$FAKE_STATE/compare_calls.log" ]
+}
+
+@test "a failed trace fails the compare stage and leaves it unfinished" {
+  compare_ready
+  FAKE_COMPARE_FAIL=sft pod_entry compare
+  [ "$status" -eq 1 ]
+  [[ $output == *"compare sft failed"* ]]
+  [ ! -e "$WORKSPACE/stages/compare.done" ]
+}

@@ -13,7 +13,19 @@ One asymmetry is known: the only old checkpoint that was found is the final one,
 
 ## Status
 
-The data pipeline, training loop, evaluation code and the budget-capped launcher are written and tested. Pretraining, SFT and evaluation have not been run on a GPU yet, so this repository has no results. They will be published after the paid runs.
+Pretraining, SFT, evaluation and a side experiment in distillation have run. The results are on the dashboard at <https://objones25.github.io/llm-from-scratch-v2/>: the verdict, the old and new runs side by side, the evaluation, each model's answers token by token, and what every stage cost.
+
+## The dashboard
+
+`site/` is the dashboard as a static page, served by GitHub Pages (`.github/workflows/pages.yml` publishes it on every push to `main` that changes it). `site/index.html` and `site/data/` are generated; `site/dash.js` and `site/theme.css` are written by hand. To refresh it from the runs:
+
+```bash
+uv run python scripts/health_report.py fetch   # W&B histories into .health_report/
+uv run python scripts/health_report.py build   # the datasets, into .health_report/out/
+uv run python scripts/health_report.py site    # site/index.html and site/data/
+```
+
+`build` also reads files that `fetch` does not get: the evaluation and compare results in `.health_report/eval/` (`scripts/pull_eval.sh`), the teacher's `summary.json` and `comparison.json` in `.health_report/teacher/`, a copy of `.launches.jsonl` as `.health_report/launches.jsonl`, and RunPod's billing records as `.health_report/billing.json`.
 
 ## The old model
 

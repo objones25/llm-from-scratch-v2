@@ -73,6 +73,9 @@ Commands:
   pretrain       GPU pod: start or resume pretraining (the same command both times)
   sft            GPU pod: start or resume SFT from the pretrained weights
   evaluate       GPU pod: score the new models
+  teacher        GPU pod: OLMo 2 1B Instruct answers distillation prompts until its time is up (after sft)
+  distill        GPU pod: SFT on the teacher's answers, starting from the SFT weights
+  compare        GPU pod: chat evaluation of the distilled model, then token traces of old, sft and distill
 The GPU is PACKEDLM_GPU (a100, the default, or h100). Every GPU stage must use the GPU the smoke run measured.
   status         spend against the cap, running pods, finished stages
   stop           ask the running pod for a checkpoint, then terminate it
@@ -289,6 +292,9 @@ stage_setup() {
     pretrain) machine=gpu limit_hours=95 ;;
     sft) machine=gpu limit_hours=12 ;;
     evaluate) machine=gpu limit_hours=2 ;;
+    teacher) machine=gpu limit_hours=2.5 ;; # the teacher generates until 10 minutes before this limit
+    distill) machine=gpu limit_hours=1.5 ;;
+    compare) machine=gpu limit_hours=1 ;;
     *) usage_error "unknown stage: $1" ;;
   esac
 }
@@ -549,7 +555,7 @@ cmd_status() {
   printf 'committed: $%s\n' "$committed"
   live=$(py live-pods --pods "$tmpdir/pods.json" --prefix "$POD_PREFIX" | tr '\n' ' ')
   printf 'running pods: %s\n' "${live:-none}"
-  for stage in prepare smoke pretrain sft evaluate; do
+  for stage in prepare smoke pretrain sft evaluate teacher distill compare; do
     printf 'stage %s finished: %s\n' "$stage" "$(py finished --launches "$(launches_file)" --stage "$stage")"
   done
   printf 'smoke throughput: %s\n' "$(py smoke-baseline --launches "$(launches_file)" 2>/dev/null || printf 'not recorded')"
@@ -572,7 +578,7 @@ cmd_stop() {
     name=$(py pod-name --pods "$tmpdir/pods.json" --id "$id")
     # Only training saves a checkpoint on request; any other pod has nothing to save, so it is terminated at once.
     case $name in
-      "${POD_PREFIX}smoke" | "${POD_PREFIX}pretrain" | "${POD_PREFIX}sft") ;;
+      "${POD_PREFIX}smoke" | "${POD_PREFIX}pretrain" | "${POD_PREFIX}sft" | "${POD_PREFIX}distill") ;;
       *)
         if ((dry_run)); then
           printf 'would terminate pod %s (%s)\n' "$id" "$name"
@@ -644,7 +650,7 @@ main() {
   case $command in
     init) cmd_init ;;
     secrets) cmd_secrets ;;
-    prepare | smoke | pretrain | sft | evaluate) launch_stage "$command" ;;
+    prepare | smoke | pretrain | sft | evaluate | teacher | distill | compare) launch_stage "$command" ;;
     status) cmd_status ;;
     stop) cmd_stop ;;
     delete-volume) cmd_delete_volume ;;

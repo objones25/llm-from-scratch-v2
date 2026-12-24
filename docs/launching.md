@@ -43,6 +43,9 @@ scripts/launch.sh smoke
 scripts/launch.sh pretrain
 scripts/launch.sh sft
 scripts/launch.sh evaluate
+scripts/launch.sh teacher   # optional, after sft: distillation
+scripts/launch.sh distill
+scripts/launch.sh compare
 ```
 
 Add `--dry-run` before any command to print what it would create and its maximum cost without creating anything
@@ -57,6 +60,9 @@ Add `--dry-run` before any command to print what it would create and its maximum
 | `pretrain` | Starts or resumes pretraining. Needs a recorded smoke result, which supplies the throughput alert baseline. | A100 SXM, up to 95 h | $208.05 |
 | `sft` | Starts or resumes SFT from `/workspace/runs/pretrain/final`. | A100 SXM, up to 12 h | $26.28 |
 | `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, scores the pretrained weights, then scores the SFT weights and the old checkpoint as chat models. | A100 SXM, up to 2 h | $4.38 |
+| `teacher` | After `sft`. Installs `teacher/uv.lock` (vLLM) in its own environment, has OLMo 2 1B Instruct answer the 200 comparison prompts greedily, then answer the distillation prompts in chunks of 4,096 until another chunk would not fit before the stop time. See "Distillation" below. | A100 SXM, up to 2.5 h | $5.48 |
+| `distill` | After `teacher`. Packs the kept teacher answers into `/workspace/data/distill`, then runs one pass of SFT over them, starting from `/workspace/runs/sft/final`, into `/workspace/runs/distill` (W&B run `distill`). | A100 SXM, up to 1.5 h | $3.29 |
+| `compare` | After `distill`. Gives the distilled model the same chat evaluation as the others (`eval/chat-distill.json`), then traces the old, SFT and distilled models on the comparison prompts (`eval/compare-<model>.json`, see below). Outputs already on the volume are kept. | A100 SXM, up to 1 h | $2.19 |
 
 The GPU stages run on the GPU named by `PACKEDLM_GPU`: `a100` (the default, A100 SXM 80 GB at $2.19/h) or `h100`
 (H100 SXM 80 GB at $4.39/h). Both are RunPod Secure Cloud prices read on 2026-12-22 and kept in `GPU_OPTIONS` in
@@ -66,7 +72,7 @@ refuse to run on another GPU than the latest smoke run measured, because the cos
 alert only hold on that GPU. To switch GPUs, set `PACKEDLM_GPU` and run `smoke` again.
 
 | `status` | Prints the cap, committed spend, running pods, which stages are finished and the smoke throughput. | none | $0 |
-| `stop` | Asks each running training pod (smoke, pretrain, sft) for a checkpoint (SIGTERM to training), waits, then terminates it. Any other pod (prepare, evaluate) has nothing to save and is terminated at once. | none | $0 |
+| `stop` | Asks each running training pod (smoke, pretrain, sft, distill) for a checkpoint (SIGTERM to training), waits, then terminates it. Any other pod (prepare, evaluate) has nothing to save and is terminated at once. | none | $0 |
 | `delete-volume` | Deletes the network volume and everything on it. | none | $0 |
 
 The maximum costs above are what `--dry-run` prints with nothing yet spent (the cap, less the storage reserve,
@@ -272,6 +278,35 @@ Set by the launcher on the pod (do not set these yourself): `PACKEDLM_STAGE`, `P
 `/workspace`), `PACKEDLM_POLL_SECONDS` (default 5), `PACKEDLM_SYNC_RETRY_S` (default 30, seconds between install attempts), `PACKEDLM_VENV_DIR` (default
 `/root/packedlm-venv`) and `PACKEDLM_SMOKE_RESULT_WAIT_S` (default 1200, how long the
 smoke pod waits for the launcher to read its result).
+
+## Distillation
+
+Added after the first evaluation, to try to make the chat model better; the design did not plan it. The model's
+tokenizer is its own (32,768 tokens) and no 1B model shares it, so the student cannot learn the teacher's token
+probabilities. It trains on the teacher's written answers instead (sequence-level distillation).
+
+- Teacher: `allenai/OLMo-2-0425-1B-Instruct` at revision `48d788eca847d4d7548f375ad03d3c9312f6139e`, Apache 2.0,
+  run with vLLM 0.35.0 in bf16, sampling at temperature 0.7 and top-p 0.95, at most 1,024 new tokens, seed 0.
+- Prompts: the first user turn of six subsets of `allenai/tulu-3-sft-mixture` at revision
+  `b14afda60f1bbebe55d5d2fa1e4df5042f97f8be` (WildChat, Persona instruction-following, Persona grade-school math,
+  Persona Python, CoCoNot and OpenAssistant; licenses in `src/packedlm/teacher.py`), at most 2,000 characters,
+  English by a simple character and word check, de-duplicated, without the 200 comparison prompts, in a seed-0
+  shuffle. Run locally on 2026-12-24, this selected 177,131 prompts.
+- Kept answers: those that finished (not cut at 1,024 tokens), are not empty and do not name OLMo, Tülu, Ai2 or the
+  Allen Institute, so the student does not learn the teacher's identity.
+- Outputs, under `/workspace/teacher/`: `prompts.jsonl`, `answers/chunk_NNNNN.jsonl` (every answer, kept or not),
+  `comparison.json` (greedy answers to the comparison prompts) and `summary.json` (counts, tokens and seconds).
+  `scripts/pull_eval.sh` downloads `eval/` without a pod; the same command with `teacher/` works for these.
+
+`python -m packedlm.compare` writes one file per model with its greedy answer to each comparison prompt, at most
+256 new tokens, and for every token its log-probability, the entropy of the next-token distribution and the three
+most likely tokens. The model also scores the teacher's greedy answer to the same prompt token by token, end token
+included; `summary.teacher_nll` is the mean over all of those tokens, so a lower value means a more teacher-like
+model. The dashboard's side-by-side view is built from these files and the teacher's `comparison.json`.
+
+The teacher stops itself before the stop time, so a short run is not an error: `distill` trains on however many
+chunks exist. The first run (on an H100, 2026-12-24) answered all 173,020 selected prompts in 33 minutes of
+generation and kept 167,133 answers, 64.9 million generated tokens (`teacher/summary.json`).
 
 ## Evaluate stage outputs
 

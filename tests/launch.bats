@@ -91,7 +91,7 @@ print(node if not isinstance(node, (dict, list)) else json.dumps(node, sort_keys
 @test "every created pod has an auto-terminate time" {
   record_smoke
   local stage
-  for stage in prepare smoke pretrain sft evaluate; do
+  for stage in prepare smoke pretrain sft evaluate teacher distill compare; do
     printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
     : >"$FAKE_STATE/calls.log"
     printf '{"stdout": "{\\"throughput_tokens_per_s\\": 30650.0, \\"eval_seconds_per_event\\": 12.5}", "stderr": "", "exitCode": 0, "timedOut": false, "truncated": false, "durationMs": 5}' >"$FAKE_STATE/exec.json"
@@ -750,4 +750,29 @@ smoke_result() { # a good smoke result as the pod's exec answer
   PACKEDLM_GPU=v100 run /bin/bash "$LAUNCH" --dry-run smoke
   [ "$status" -eq 2 ]
   [[ $output == *"PACKEDLM_GPU must be a100 or h100, got 'v100'"* ]]
+}
+
+@test "the teacher pod may run 2.5 hours, the distill pod 1.5 hours and the compare pod 1 hour" {
+  record_smoke
+  local stage hours started stops
+  for stage in teacher distill compare; do
+    printf '{"pods": [], "pagination": {"hasNextPage": false, "nextCursor": null}}' >"$FAKE_STATE/pods.json"
+    : >"$FAKE_STATE/calls.log"
+    typed "$stage" "$stage"
+    [ "$status" -eq 0 ] || { echo "stage $stage: $output"; false; }
+    case $stage in
+      teacher) hours='at most 2.5000 hours' ;;
+      distill) hours='at most 1.5000 hours' ;;
+      compare) hours='at most 1.0000 hours' ;;
+    esac
+    [[ $output == *"$hours"* ]] || { echo "stage $stage: $output"; false; }
+  done
+}
+
+@test "status lists the teacher, distill and compare stages" {
+  run "$LAUNCH" status
+  [ "$status" -eq 0 ]
+  [[ $output == *"stage teacher finished: no"* ]]
+  [[ $output == *"stage distill finished: no"* ]]
+  [[ $output == *"stage compare finished: no"* ]]
 }

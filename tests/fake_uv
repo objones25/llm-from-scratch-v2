@@ -10,6 +10,7 @@ printf '%s\n' "$*" >>"$state/uv_calls.log"
 case ${1-} in
   sync)
     printf 'UV_PROJECT_ENVIRONMENT=%s UV_HTTP_TIMEOUT=%s\n' "${UV_PROJECT_ENVIRONMENT-}" "${UV_HTTP_TIMEOUT-}" >>"$state/sync_env.log"
+    printf '%s\n' "$*" >>"$state/sync_calls.log"
     fails_left=${FAKE_SYNC_FAILS:-0}
     count=$(wc -l <"$state/sync_env.log" | tr -d ' ')
     if ((count <= fails_left)); then
@@ -21,6 +22,16 @@ case ${1-} in
   run) shift ;;
   *) exit 64 ;;
 esac
+# `uv run --locked --project DIR ...` (the teacher's environment): record the project, then drop the options
+while [[ ${1-} == --* ]]; do
+  case $1 in
+    --project)
+      printf '%s\n' "$2" >>"$state/run_projects.log"
+      shift 2
+      ;;
+    *) shift ;;
+  esac
+done
 if [[ ${1-} == hf ]]; then # uv run hf download REPO --local-dir DIR
   printf '%s\n' "$*" >>"$state/hf_calls.log"
   if [[ -n ${FAKE_HF_FAIL-} ]]; then exit 1; fi
@@ -49,6 +60,16 @@ case $module in
   packedlm.evaluate)
     printf '%s\n' "$*" >>"$state/evaluate_calls.log"
     if [[ -n ${FAKE_EVALUATE_FAIL_OUT-} && $* == *"/$FAKE_EVALUATE_FAIL_OUT"* ]]; then exit 1; fi
+    exit 0
+    ;;
+  packedlm.compare)
+    printf '%s\n' "$*" >>"$state/compare_calls.log"
+    if [[ -n ${FAKE_COMPARE_FAIL-} && $* == *"--name $FAKE_COMPARE_FAIL "* ]]; then exit 1; fi
+    exit 0
+    ;;
+  packedlm.teacher)
+    printf 'PYTHONPATH=%s UV_PROJECT_ENVIRONMENT=%s %s\n' "${PYTHONPATH-}" "${UV_PROJECT_ENVIRONMENT-}" "$*" >>"$state/teacher_calls.log"
+    if [[ -n ${FAKE_TEACHER_FAIL-} && $1 == "$FAKE_TEACHER_FAIL" ]]; then exit 1; fi
     exit 0
     ;;
   packedlm.train) ;;

@@ -24,6 +24,8 @@ readonly SYNC_RETRY_S=${PACKEDLM_SYNC_RETRY_S:-30}
 # network volume was slow enough that uv's 30 s download timeout ran out (first prepare launch, 2026-12-22). Every
 # `uv run` below reads these, so they are exported once here.
 export UV_PROJECT_ENVIRONMENT=${PACKEDLM_VENV_DIR:-/root/packedlm-venv}
+# The teacher stage's vLLM pins its own torch, so it gets its own lock (teacher/uv.lock) and its own environment.
+readonly TEACHER_VENV=${PACKEDLM_TEACHER_VENV_DIR:-/root/teacher-venv}
 export UV_HTTP_TIMEOUT=300
 readonly SMOKE_KILL_STEP=120
 readonly SMOKE_STEPS=200
@@ -87,10 +89,12 @@ seconds_left() {
 train_cmd() {
   local which=$1 run_dir=$2
   shift 2
-  local data_dir=$data/pretrain
-  if [[ $which == sft ]]; then data_dir=$data/sft; fi
-  train_command=(uv run python -m packedlm.train "$which" --data "$data_dir" --checkpoints "$run_dir" --validation "$data/validation" --require-cuda)
+  # distill is the sft trainer on the teacher's answers, starting from the SFT weights, under its own W&B name
+  local data_dir=$data/$which mode=$which
+  if [[ $which == distill ]]; then mode=sft; fi
+  train_command=(uv run python -m packedlm.train "$mode" --data "$data_dir" --checkpoints "$run_dir" --validation "$data/validation" --require-cuda)
   if [[ $which == sft ]]; then train_command+=(--init "$runs/pretrain/final"); fi
+  if [[ $which == distill ]]; then train_command+=(--init "$runs/sft/final" --wandb-name distill --wandb-tag distill); fi
   if [[ -n ${PACKEDLM_DOLLARS_PER_HOUR:-} ]]; then train_command+=(--dollars-per-hour "$PACKEDLM_DOLLARS_PER_HOUR"); fi
   if [[ -n ${PACKEDLM_THROUGHPUT_BASELINE:-} ]]; then train_command+=(--throughput-baseline "$PACKEDLM_THROUGHPUT_BASELINE"); fi
   train_command+=("$@")
@@ -165,12 +169,14 @@ check_download_speed() {
   done
 }
 
+# install_project [PROJECT_DIR VENV]: the locked packages of the project (default) or of another lock, e.g. the teacher's
 install_project() {
+  local project=${1:-$repo_root} venv=${2:-$UV_PROJECT_ENVIRONMENT}
   python -m pip install --quiet "uv==$UV_VERSION" || fail "could not install uv"
   local attempt=0
   while ((attempt < SYNC_ATTEMPTS)); do
     attempt=$((attempt + 1))
-    if uv sync --locked; then return 0; fi
+    if UV_PROJECT_ENVIRONMENT=$venv uv sync --locked --project "$project"; then return 0; fi
     log "uv sync --locked failed (attempt $attempt of $SYNC_ATTEMPTS); the uv output above says why"
     if ((attempt < SYNC_ATTEMPTS)); then sleep "$SYNC_RETRY_S"; fi
   done
@@ -326,6 +332,53 @@ chat_evaluation() {
   uv run python -m packedlm.evaluate --weights "$1" --out "$2" --kind chat --validation "$data/validation" --prompts artifacts/comparison_prompts.json
 }
 
+# teacher_python ARGS...: python -m packedlm.teacher in the teacher's environment; it imports only the standard
+# library from this repository, so src goes on PYTHONPATH instead of installing the project there
+teacher_python() {
+  PYTHONPATH="$repo_root/src" UV_PROJECT_ENVIRONMENT=$TEACHER_VENV uv run --locked --project "$repo_root/teacher" python -m packedlm.teacher "$@"
+}
+
+# teacher: OLMo 2 1B Instruct answers the shuffled prompts in chunks until the time left will not fit another chunk,
+# after first answering the comparison prompts greedily. A rerun continues after the last whole chunk.
+stage_teacher() {
+  [[ -e $workspace/stages/sft.done ]] || fail "the teacher stage comes after sft (stages/sft.done is missing)"
+  teacher_python check || fail "the teacher environment's torch cannot see a CUDA GPU"
+  run_with_deadline teacher_python generate --out "$workspace/teacher" --deadline-epoch "$deadline_s" --comparison-prompts "$repo_root/artifacts/comparison_prompts.json" || fail "the teacher stage failed; whole chunks stay in $workspace/teacher/answers, rerun to continue"
+  log "teacher answers written to $workspace/teacher"
+}
+
+# distill: pack the kept teacher answers, then one pass of SFT over them from the SFT weights
+stage_distill() {
+  [[ -e $workspace/stages/teacher.done ]] || fail "the distill stage needs the teacher's answers (stages/teacher.done is missing)"
+  [[ -e $runs/sft/final/model.safetensors ]] || fail "the distill stage starts from the SFT weights, and $runs/sft/final/model.safetensors is missing"
+  if [[ ! -e $data/distill.prepared ]]; then
+    uv run python -m packedlm.prepare distill --answers "$workspace/teacher/answers" --out "$data/distill" || fail "prepare distill failed"
+    : >"$data/distill.prepared"
+  fi
+  supervise distill "$runs/distill"
+  log "stage distill finished"
+}
+
+# compare: the distilled model gets the same chat evaluation as the others, then the old, SFT and distilled models
+# are each traced token by token on the comparison prompts and score the teacher's greedy answers, for the
+# dashboard's side-by-side view. An output already on the volume is not computed again.
+stage_compare() {
+  local old=$workspace/old-v1 teacher=$workspace/teacher/comparison.json name weights out
+  [[ -e $workspace/stages/distill.done ]] || fail "the compare stage comes after distill (stages/distill.done is missing)"
+  [[ -e $teacher ]] || fail "the compare stage needs the teacher's answers to the comparison prompts ($teacher is missing)"
+  [[ -e $old/model.safetensors ]] || fail "the compare stage reuses the old weights the evaluate stage downloaded ($old is missing)"
+  verify_old_weights "$old"
+  mkdir -p "$workspace/eval"
+  out=$workspace/eval/chat-distill.json
+  [[ -e $out ]] || chat_evaluation "$runs/distill/final" "$out" || fail "evaluate chat (distill) failed"
+  for name in old sft distill; do
+    if [[ $name == old ]]; then weights=$old; else weights=$runs/$name/final; fi
+    out=$workspace/eval/compare-$name.json
+    [[ -e $out ]] && continue
+    uv run python -m packedlm.compare --weights "$weights" --name "$name" --prompts artifacts/comparison_prompts.json --teacher "$teacher" --out "$out" || fail "compare $name failed"
+  done
+}
+
 main() {
   mkdir -p "$logs" "$data" "$runs" "$workspace/stages"
   exec > >(tee -a "$logs/$stage-$started_s.log") 2>&1
@@ -340,7 +393,7 @@ main() {
     fail "no prepared data on this volume (stages/prepare.done is missing); run 'launch.sh prepare' first"
   fi
   check_download_speed
-  install_project
+  if [[ $stage == teacher ]]; then install_project "$repo_root/teacher" "$TEACHER_VENV"; else install_project; fi
   case $stage in
     prepare) stage_prepare ;;
     smoke)
@@ -354,6 +407,15 @@ main() {
     evaluate)
       check_gpu_environment
       stage_evaluate
+      ;;
+    teacher) stage_teacher ;;
+    distill)
+      check_gpu_environment
+      stage_distill
+      ;;
+    compare)
+      check_gpu_environment
+      stage_compare
       ;;
     *) fail "unknown stage $stage" ;;
   esac

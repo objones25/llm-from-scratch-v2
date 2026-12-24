@@ -1,6 +1,7 @@
 """Builds the validation, pretraining and SFT data.
 
     python -m packedlm.prepare {validation,pretrain,sft} --out DIR [--min-tokens N]
+    python -m packedlm.prepare distill --answers DIR --out DIR
 
 Reading the source (``fineweb_source``, ``smoltalk_source``) is kept apart from packing (``build_*``): the
 build functions take a callable that opens the source at a position and yields plain Python objects, so tests
@@ -44,6 +45,7 @@ from packedlm.shards import (
     WriterState,
     write_text_atomic,
 )
+from packedlm.teacher import TeacherError, answers_digest, read_answers
 
 logger = logging.getLogger(__name__)
 
@@ -631,6 +633,22 @@ def smoltalk_source(split: str, revision: str) -> Callable[[SourcePosition], Ite
     return open_conversations
 
 
+def teacher_source(answers: Path) -> Callable[[SourcePosition], Iterator[SourceConversation]]:
+    """The kept teacher answers (``packedlm.teacher``) as one-turn conversations, by chunk and row."""
+
+    def open_conversations(position: SourcePosition) -> Iterator[SourceConversation]:
+        for chunk, row, prompt, answer in read_answers(answers):
+            if (chunk, row) < (position.file_index, position.row):
+                continue
+            messages: tuple[Message, ...] = (
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            )
+            yield SourceConversation(SourcePosition(chunk, row), messages)
+
+    return open_conversations
+
+
 def _messages(raw: object, row_index: int) -> tuple[Message, ...]:
     if not isinstance(raw, list):
         raise PrepareError(f"row {row_index} has no message list")
@@ -652,7 +670,7 @@ def _messages(raw: object, row_index: int) -> tuple[Message, ...]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m packedlm.prepare", description=(__doc__ or "").split("\n")[0])
     stages = parser.add_subparsers(dest="stage", required=True)
-    for name in ("validation", "pretrain", "sft"):
+    for name in ("validation", "pretrain", "sft", "distill"):
         stage = stages.add_parser(name)
         stage.add_argument("--out", type=Path, required=True)
         stage.add_argument("--tokenizer", type=Path, default=REPO_ROOT / "artifacts" / "tokenizer.json")
@@ -661,13 +679,15 @@ def build_parser() -> argparse.ArgumentParser:
             stage.add_argument("--shard-tokens", type=int, default=DEFAULT_SHARD_TOKENS)
         if name == "pretrain":
             stage.add_argument("--min-tokens", type=int, default=PRETRAIN_TOKENS)
+        if name == "distill":
+            stage.add_argument("--answers", type=Path, required=True, help="the teacher stage's answers/ folder")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         return _run(argv)
-    except PrepareError as error:
+    except (PrepareError, TeacherError) as error:
         logger.error(  # obs: allow LOG006 (PrepareError is typed and expected; its message is the explanation)
             "%s", error
         )
@@ -720,6 +740,9 @@ def _run(argv: Sequence[str] | None) -> int:
             vocab_size=vocab,
             end_id=END_ID,
         )
+    elif args.stage == "distill":
+        plan = Plan(SFT, answers_digest(args.answers), tokenizer_sha256, args.shard_tokens, None, "", "")
+        result = build_sft(args.out, plan, teacher_source(args.answers), tok, vocab_size=vocab, end_id=END_ID)
     else:
         plan = Plan(SFT, SMOLTALK_REVISION, tokenizer_sha256, args.shard_tokens, None, "", "")
         result = build_sft(

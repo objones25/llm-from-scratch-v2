@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import html
 import json
 import math
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,20 +32,29 @@ import numpy as np
 import pandas as pd
 
 __all__ = [
+    "BEHAVIOUR_DATASETS",
     "DATASETS",
+    "STORY_DATASETS",
     "Runs",
     "SftRuns",
     "backtest",
+    "behaviour",
     "build",
     "cross_step",
+    "crosschecks",
     "dataset_documents",
     "forecast",
+    "ledger",
     "loss_spikes",
     "non_embedding_parameters",
+    "repeats_itself",
     "scan",
     "sig",
+    "site_page",
     "stalls",
+    "story",
     "thin",
+    "write_site",
 ]
 
 REPO = Path(__file__).resolve().parents[1]
@@ -51,6 +63,7 @@ OLD_RUN_RECORD = REPO / "artifacts" / "old_run.json"
 OLD_PROJECT = "objones25/llm-training"  # the project artifacts/old_run.json names in its source
 DEFAULT_RUN = "objones25/llm-from-scratch-v2/4604b39f"
 DEFAULT_SFT_RUN = "objones25/llm-from-scratch-v2/cb2b1986"
+DEFAULT_DISTILL_RUN = "objones25/llm-from-scratch-v2/4216db07"
 # The old run's SFT: 12,000 steps from its pretrained weights, LR 3e-5 to 3e-6 after 300 warmup steps (its W&B config).
 OLD_SFT_RUN = "objones25/llm-training/0bcu0prs"
 DEFAULT_DIR = REPO / ".health_report"  # inside the repo so the artifact upload tool may attach its files
@@ -1160,11 +1173,12 @@ def build(runs: Runs) -> dict[str, Rows]:
 
 def dataset_documents(blobs: Mapping[str, str], *, updated_at: str) -> dict[str, dict[str, Any]]:
     """The dashboard's ``datasets/<name>`` documents, each pointing at its uploaded file."""
-    missing = [name for name in DATASETS if name not in blobs]
+    all_sets = DATASETS | BEHAVIOUR_DATASETS | STORY_DATASETS
+    missing = [name for name in all_sets if name not in blobs]
     if missing:
         raise KeyError(f"no uploaded file for datasets {', '.join(missing)}")
     docs = {}
-    for name, (title, description, _) in DATASETS.items():
+    for name, (title, description, _) in all_sets.items():
         docs[f"datasets/{name}"] = {
             "title": title,
             "description": description,
@@ -1178,7 +1192,15 @@ def dataset_documents(blobs: Mapping[str, str], *, updated_at: str) -> dict[str,
 # ---------------------------------------------------------------------------------------------------- I/O
 
 
-def _fetch(run_path: str, sft_path: str, directory: Path) -> None:
+def _fetch_distill(path: str, directory: Path) -> None:
+    import wandb  # only fetch needs it
+
+    run = wandb.Api(timeout=120).run(path)
+    run.history(samples=1_000_000, pandas=True).to_parquet(directory / "distill_history.parquet")
+    print(f"fetched the distill run {path} ({run.state}) into {directory}")
+
+
+def _fetch(run_path: str, sft_path: str, directory: Path, distill_path: str = DEFAULT_DISTILL_RUN) -> None:
     import wandb  # only fetch needs it
 
     api = wandb.Api(timeout=120)
@@ -1217,11 +1239,383 @@ def _fetch(run_path: str, sft_path: str, directory: Path) -> None:
         "old_sft": OLD_SFT_RUN,
         "old_sft_gpu": (old_sft.metadata or {}).get("gpu"),
     }
+    manifest["distill"] = distill_path
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=1, default=str))
+    _fetch_distill(distill_path, directory)
     print(
         f"fetched {run_path} ({new.state}), {len(old_ids)} old segments, SFT {sft_path} ({sft.state}) and old SFT "
         f"{OLD_SFT_RUN} into {directory}"
     )
+
+
+# ------------------------------------------------------------------------------------------- behaviour
+
+# The models traced by `python -m packedlm.compare`, in column order: (name, label, chat evaluation file).
+# The distilled model is optional so the view can be built before the compare stage has run on it.
+STUDENTS = (
+    ("old", "Old model (v1)", "chat-old.json"),
+    ("sft", "New SFT", "chat.json"),
+    ("distill", "Distilled", "chat-distill.json"),
+)
+REQUIRED_STUDENTS = ("old", "sft")
+TEACHER_LABEL = "OLMo 2 1B Instruct (teacher)"
+BENCHMARK_NAMES = ("arc_easy", "hellaswag", "piqa")
+
+BEHAVIOUR_DATASETS: dict[str, tuple[str, str, str]] = {
+    "behaviour_models": (
+        "Models side by side: scores and behaviour",
+        "Benchmarks and SmolTalk loss (python -m packedlm.evaluate) and the trace summary (python -m packedlm.compare).",
+        "one row per model, the teacher last",
+    ),
+    "behaviour_prompts": (
+        "Comparison prompts: per-model summary",
+        "Per prompt and model: teacher-answer loss per token, tokens agreeing with the teacher, answer length.",
+        "one row per comparison prompt",
+    ),
+    "behaviour_tokens": (
+        "Comparison answers token by token",
+        "Each model's greedy answer with log-probability, entropy and runner-up tokens, and the teacher's answer.",
+        "one row per prompt and model; tlp is the teacher's answer scored by that model, end token last",
+    ),
+}
+
+
+LOOP_TOKENS = 8  # an answer "repeats itself" when some run of this many tokens appears LOOP_TIMES times or more
+LOOP_TIMES = 3
+
+
+def repeats_itself(tokens: list[str]) -> bool:
+    counts: dict[tuple[str, ...], int] = {}
+    for i in range(len(tokens) - LOOP_TOKENS + 1):
+        run = tuple(tokens[i : i + LOOP_TOKENS])
+        counts[run] = counts.get(run, 0) + 1
+        if counts[run] >= LOOP_TIMES:
+            return True
+    return False
+
+
+def _agreeing_prefix(student: list[str], teacher: list[str]) -> int:
+    n = 0
+    for a, b in zip(student, teacher, strict=False):
+        if a != b:
+            break
+        n += 1
+    return n
+
+
+def behaviour(directory: Path) -> dict[str, Rows]:
+    """The side-by-side datasets from DIR/eval (compare-*.json, chat*.json) and DIR/teacher/comparison.json."""
+    teacher_path = directory / "teacher" / "comparison.json"
+    teacher = json.loads(teacher_path.read_text())
+    teacher_sha = hashlib.sha256(teacher_path.read_bytes()).hexdigest()
+    students: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
+    for name, label, chat_file in STUDENTS:
+        path = directory / "eval" / f"compare-{name}.json"
+        if not path.exists():
+            if name in REQUIRED_STUDENTS:
+                raise FileNotFoundError(f"{path} is missing")
+            continue
+        trace = json.loads(path.read_text())
+        chat = json.loads((directory / "eval" / chat_file).read_text())
+        if trace["teacher_sha256"] != teacher_sha:
+            raise ValueError(f"{path} was traced against another teacher file than {teacher_path}")
+        students.append((name, label, chat_file, trace, chat))
+    for field in ("prompts_sha256", "tokenizer_sha256"):
+        if len({s[3][field] for s in students}) != 1:
+            raise ValueError(f"the compare files disagree on {field}")
+    prompts = [a["prompt"] for a in students[0][3]["answers"]]
+    if [t["prompt"] for t in teacher] != prompts or any(
+        [a["prompt"] for a in s[3]["answers"]] != prompts for s in students
+    ):
+        raise ValueError("the compare files and the teacher file do not hold the same prompts in the same order")
+
+    models: Rows = []
+    for name, label, chat_file, trace, chat in students:
+        row: dict[str, Any] = {"model": name, "label": label}
+        for bench in BENCHMARK_NAMES:
+            b = chat["benchmarks"][bench]
+            row |= {
+                bench: b["score"],
+                f"{bench}_lo": b["interval"][0],
+                f"{bench}_hi": b["interval"][1],
+                f"{bench}_chance": b["chance"],
+            }
+        row |= {
+            "smoltalk_loss": chat["losses"]["smoltalk_loss"]["value"],
+            "teacher_nll": trace["summary"]["teacher_nll"],
+            "finished": trace["summary"]["stopped"],
+            "answers": len(trace["answers"]),
+            "mean_tokens": sig(np.mean([len(a["tokens"]) for a in trace["answers"]]), 4),
+            "mean_entropy": trace["summary"]["mean_entropy"],
+            "max_new_tokens": trace["max_new_tokens"],
+            "repeats": sum(repeats_itself(a["tokens"]) for a in trace["answers"]),
+            "cut_looping": sum(not a["stopped"] and repeats_itself(a["tokens"]) for a in trace["answers"]),
+            "weights_sha256": trace["weights_sha256"],
+            "git_commit": trace["git_commit"],
+            "source": f"eval/compare-{name}.json, eval/{chat_file}",
+        }
+        models.append(row)
+    teacher_tokens = [a["teacher_tokens"] for a in students[0][3]["answers"]]
+    limit = students[0][3]["max_new_tokens"]
+    if any(s[3]["max_new_tokens"] != limit for s in students):
+        raise ValueError("the compare files were traced with different token limits")
+    models.append(
+        {
+            "model": "teacher",
+            "label": TEACHER_LABEL,
+            **{b: None for b in BENCHMARK_NAMES},
+            "smoltalk_loss": None,
+            "teacher_nll": None,
+            # Like for like: the teacher could write 1,024 of its own tokens; count only answers within the students' limit.
+            "finished": sum(len(t) <= limit for t in teacher_tokens),
+            "max_new_tokens": limit,
+            "repeats": sum(repeats_itself(t) for t in teacher_tokens),
+            "cut_looping": sum(len(t) > limit and repeats_itself(t[:limit]) for t in teacher_tokens),
+            "answers": len(teacher),
+            "mean_tokens": sig(np.mean([len(t) for t in teacher_tokens]), 4),
+            "mean_entropy": None,
+            "source": "teacher/comparison.json (python -m packedlm.teacher, greedy)",
+        }
+    )
+
+    prompt_rows: Rows = []
+    token_rows: Rows = []
+    for i, prompt in enumerate(prompts):
+        row = {"i": i, "prompt": prompt, "teacher_tokens": len(teacher_tokens[i])}
+        for name, _, _, trace, _ in students:
+            a = trace["answers"][i]
+            scores = a["teacher_logprob"]
+            row |= {
+                f"{name}_nll": sig(-sum(scores) / len(scores), 4),
+                f"{name}_agree": _agreeing_prefix(a["tokens"], teacher_tokens[i]),
+                f"{name}_tokens": len(a["tokens"]),
+                f"{name}_stopped": a["stopped"],
+            }
+            token_rows.append(
+                {
+                    "i": i,
+                    "model": name,
+                    "t": a["tokens"],
+                    "lp": [round(x, 2) for x in a["logprob"]],
+                    "h": [round(x, 2) for x in a["entropy"]],
+                    "alt": [[[t, round(lp, 2)] for t, lp in step[1:]] for step in a["top"]],
+                    "stop": a["stopped"],
+                    "tlp": [round(x, 2) for x in scores],
+                }
+            )
+        token_rows.append({"i": i, "model": "teacher", "t": teacher_tokens[i]})
+        prompt_rows.append(row)
+    return {"behaviour_models": models, "behaviour_prompts": prompt_rows, "behaviour_tokens": token_rows}
+
+
+# ------------------------------------------------------------------------------------------------ story
+
+# Which chapter of the page each launcher stage belongs to.
+CHAPTERS = {
+    "prepare": "pretraining",
+    "smoke": "pretraining",
+    "pretrain": "pretraining",
+    "sft": "sft",
+    "evaluate": "evaluation",
+    "teacher": "distillation",
+    "distill": "distillation",
+    "compare": "comparison",
+}
+
+STORY_DATASETS: dict[str, tuple[str, str, str]] = {
+    "story_ledger": (
+        "Where the money went, stage by stage",
+        "Every pod the launcher started (.launches.jsonl), with the hours and dollars RunPod billed for it.",
+        "one row per stage, then pods missing from the ledger and volume storage; usd is blank if not billed yet",
+    ),
+    "story_checks": (
+        "Evaluation cross-checks",
+        "The evaluate stage's losses against what training logged to W&B, and why the old checkpoint is not comparable.",
+        "one row per check",
+    ),
+    "story_distill": (
+        "The distillation experiment in numbers",
+        "Teacher generation (teacher/summary.json) and the distill run (W&B), before and after.",
+        "one row",
+    ),
+    "distill_train": (
+        "Distill run: training loss",
+        "train/loss and train/lr per step of the distill run, from W&B.",
+        "one row per step",
+    ),
+}
+
+
+def _hours(start: str, end: str) -> float:
+    a = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
+    b = dt.datetime.fromisoformat(end.replace("Z", "+00:00"))
+    return (b - a).total_seconds() / 3600
+
+
+def ledger(launches_path: Path, billing_path: Path) -> Rows:
+    """One row per launcher stage: attempts, first start, last end, wall and billed hours, billed dollars."""
+    events = [json.loads(line) for line in launches_path.read_text().splitlines() if line.strip()]
+    billing = json.loads(billing_path.read_text())
+    billed: dict[str, list[float]] = {}
+    for rec in billing["pods"]:
+        ms_usd = billed.setdefault(rec["pod_id"], [0.0, 0.0])
+        ms_usd[0] += rec["time_billed_ms"]
+        ms_usd[1] += rec["usd"]
+    launches = {e["pod_id"]: e for e in events if e["event"] == "launch"}
+    ends = {e["pod_id"]: e["at"] for e in events if e["event"] == "outcome"}
+    stages: dict[str, dict[str, Any]] = {}
+    for pod, launch in launches.items():
+        stage = launch["stage"]
+        row = stages.setdefault(
+            stage,
+            {
+                "stage": stage,
+                "chapter": CHAPTERS.get(stage, "other"),
+                "attempts": 0,
+                "pods": [],
+                "started_at": None,
+                "ended_at": None,
+                "wall_h": 0.0,
+                "billed_h": 0.0,
+                "usd": 0.0,
+                "unbilled": 0,
+            },
+        )
+        row["attempts"] += 1
+        row["pods"].append(pod)
+        row["started_at"] = min(filter(None, [row["started_at"], launch["started_at"]]))
+        if pod in ends:
+            row["ended_at"] = max(filter(None, [row["ended_at"], ends[pod]]))
+            row["wall_h"] += _hours(launch["started_at"], ends[pod])
+        if pod in billed:
+            row["billed_h"] += billed[pod][0] / 3_600_000
+            row["usd"] += billed[pod][1]
+        else:
+            row["unbilled"] += 1
+    rows: Rows = []
+    for row in sorted(stages.values(), key=lambda r: r["started_at"]):
+        if row["unbilled"] == row["attempts"]:
+            row["usd"] = row["billed_h"] = None  # launched after the billing snapshot was read
+        row["pods"] = ", ".join(row["pods"])
+        row["usd"] = None if row["usd"] is None else round(row["usd"], 4)  # cents must add up to the bill
+        row["billed_h"] = None if row["billed_h"] is None else sig(row["billed_h"], 4)
+        row["wall_h"] = sig(row["wall_h"], 4)
+        rows.append(row)
+    stray = [p for p in billed if p not in launches]
+    rows.append(
+        {
+            "stage": "unlisted pods",
+            "chapter": "other",
+            "attempts": len(stray),
+            "pods": ", ".join(stray),
+            "usd": round(sum(billed[p][1] for p in stray), 4),
+            "billed_h": sig(sum(billed[p][0] for p in stray) / 3_600_000, 4),
+        }
+    )
+    rows.append({"stage": "storage", "chapter": "other", "usd": round(billing["storage_usd"], 4)})
+    for r in rows:
+        r["billing_read_at"] = billing["read_at"]
+    return rows
+
+
+AGREE_NATS = 1e-3  # the design's cross-check tolerance is 1e-4 for the same code and data; 1e-3 allows bf16 rounding
+
+
+def crosschecks(directory: Path, *, logged_old_protocol: float, logged_packed: float, old_final: float) -> Rows:
+    """The evaluate stage's numbers against the training logs: the comparison rests on these agreeing."""
+
+    def loss(name: str, key: str) -> float:
+        return float(json.loads((directory / "eval" / f"{name}.json").read_text())["losses"][key]["value"])
+
+    fp32 = loss("old-protocol-new-fp32", "old_protocol_loss")
+    bf16 = loss("old-protocol-new-bf16", "old_protocol_loss")
+    packed = loss("base", "packed_loss")
+    old = loss("old-protocol-old-fp32", "old_protocol_loss")
+
+    def row(check: str, measured: float, reference: float, source: str, verdict: str | None = None) -> dict[str, Any]:
+        diff = measured - reference
+        return {
+            "check": check,
+            "measured": sig(measured, 6),
+            "reference": sig(reference, 6),
+            "difference": sig(diff, 3),
+            "verdict": verdict or ("agrees" if abs(diff) < AGREE_NATS else "differs"),
+            "source": source,
+        }
+
+    return [
+        row(
+            "new base model, old protocol: evaluate against W&B",
+            fp32,
+            logged_old_protocol,
+            "eval/old-protocol-new-fp32.json; W&B 4604b39f val/old_protocol_loss at step 18,500",
+        ),
+        row(
+            "new base model, bf16 against fp32",
+            bf16,
+            fp32,
+            "eval/old-protocol-new-bf16.json; eval/old-protocol-new-fp32.json",
+        ),
+        row(
+            "new base model, packed loss: evaluate against W&B",
+            packed,
+            logged_packed,
+            "eval/base.json; W&B 4604b39f val/packed_loss at step 18,500",
+        ),
+        row(
+            "old published checkpoint, old protocol",
+            old,
+            old_final,
+            "eval/old-protocol-old-fp32.json; artifacts/old_run.json (run n1n3wbq5, step 18,500)",
+            "not comparable",
+        ),
+    ]
+
+
+def story(directory: Path, *, built: Mapping[str, Rows], behaviour_rows: Mapping[str, Rows]) -> dict[str, Rows]:
+    """The datasets that tie the chapters together: costs, cross-checks and the distillation experiment."""
+    hist = pd.read_parquet(directory / "new_history.parquet")
+    last = hist[hist["val/old_protocol_loss"].notna()].iloc[-1]
+    checks = crosschecks(
+        directory,
+        logged_old_protocol=float(last["val/old_protocol_loss"]),
+        logged_packed=float(last["val/packed_loss"]),
+        old_final=float(built["headline"][0]["old_final"]),
+    )
+    teacher = json.loads((directory / "teacher" / "summary.json").read_text())
+    distill = pd.read_parquet(directory / "distill_history.parquet")
+    train = distill[distill["train/loss"].notna()]
+    models = {m["model"]: m for m in behaviour_rows["behaviour_models"]}
+    before, after = models["sft"], models.get("distill")
+    if after is None:
+        raise FileNotFoundError("the distillation story needs eval/compare-distill.json")
+    val = distill["val/smoltalk_loss"].dropna()
+    summary = {
+        "teacher_prompts": teacher["prompts_selected"],
+        "teacher_kept": teacher["answers_kept"],
+        "teacher_tokens_m": sig(teacher["generated_tokens_this_run"] / 1e6, 3),
+        "teacher_minutes": sig(teacher["generating_s_this_run"] / 60, 3),
+        "distill_steps": int(train["step"].max()) + 1,
+        "distill_minutes": sig(float(distill["_runtime"].max()) / 60, 3),
+        "distill_spend_usd": sig(float(train["train/spend_usd"].max()), 3),
+        "distill_loss_first": sig(float(train["train/loss"].iloc[0]), 4),
+        "distill_loss_last": sig(float(train["train/loss"].iloc[-1]), 4),
+        "smoltalk_before": before["smoltalk_loss"],
+        "smoltalk_after": float(val.iloc[-1]),
+        "source": "teacher/summary.json; W&B " + DEFAULT_DISTILL_RUN.rsplit("/", 1)[1],
+    }
+    for key in ("teacher_nll", "finished", "repeats", "arc_easy", "hellaswag", "piqa", "mean_tokens"):
+        summary[f"{key}_before"], summary[f"{key}_after"] = before[key], after[key]
+    series = [
+        {"step": int(r["step"]), "loss": sig(float(r["train/loss"]), 5), "lr": float(r["train/lr"])}
+        for _, r in train.iterrows()
+    ]
+    return {
+        "story_ledger": ledger(directory / "launches.jsonl", directory / "billing.json"),
+        "story_checks": checks,
+        "story_distill": [summary],
+        "distill_train": series,
+    }
 
 
 def _load(directory: Path) -> tuple[Runs, dict[str, Any]]:
@@ -1252,6 +1646,31 @@ def _build(directory: Path) -> None:
     out.mkdir(exist_ok=True)
     code = Path(__file__).read_text()
     snapshot = data["summary"][0]["snapshot"]
+    behaviour_rows = behaviour(directory)
+    story_rows = story(directory, built=data, behaviour_rows=behaviour_rows)
+    for name, rows in story_rows.items():
+        meta = [
+            {
+                "label": "Sources",
+                "value": "; ".join(sorted({str(r["source"]) for r in rows if "source" in r}))
+                or STORY_DATASETS[name][1],
+            },
+            {"label": "Rows", "value": STORY_DATASETS[name][2]},
+            {"label": "health_report.py", "value": code, "type": "code", "lang": "python"},
+        ]
+        (out / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}, allow_nan=False, ensure_ascii=False))
+    for name, rows in behaviour_rows.items():
+        meta = [
+            {
+                "label": "Files",
+                "value": ", ".join(
+                    sorted({str(r["source"]) for r in rows if "source" in r}) or ["eval/compare-*.json"]
+                ),
+            },
+            {"label": "Rows", "value": BEHAVIOUR_DATASETS[name][2]},
+            {"label": "health_report.py", "value": code, "type": "code", "lang": "python"},
+        ]
+        (out / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}, allow_nan=False, ensure_ascii=False))
     for name, rows in data.items():
         sft_set = name.startswith("sft_")
         meta = [
@@ -1264,7 +1683,7 @@ def _build(directory: Path) -> None:
         (out / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}, allow_nan=False))
     head = data["headline"][0]
     print(
-        f"wrote {len(data)} datasets to {out}; run {manifest['new_state']} at step {head['step']}, "
+        f"wrote {len(data) + len(behaviour_rows) + len(story_rows)} datasets to {out}; run {manifest['new_state']} at step {head['step']}, "
         f"checks {data['summary'][0]['problems']} problem / {data['summary'][0]['watches']} watch; "
         f"SFT {manifest['sft_state']} at step {data['sft_summary'][0]['step']}, "
         f"checks {data['sft_summary'][0]['problems']} problem / {data['sft_summary'][0]['watches']} watch"
@@ -1280,25 +1699,102 @@ def _docs(directory: Path, blobs_path: Path) -> None:
         (docs / f"{path.replace('/', '__')}.json").write_text(json.dumps(doc))
     (docs / "dash__meta.json").write_text(json.dumps({"title": DASHBOARD_TITLE}))
     (docs / "files__index.html.json").write_text(json.dumps({"text": PAGE.read_text()}))
-    print(f"wrote {len(DATASETS) + 2} documents to {docs}; file names are document paths with / as __")
+    print(
+        f"wrote {len(DATASETS) + len(BEHAVIOUR_DATASETS) + len(STORY_DATASETS) + 2} documents to {docs}; file names are document paths with / as __"
+    )
+
+
+# ------------------------------------------------------------------------------------------------ GitHub Pages
+
+SITE = REPO / "site"  # served by .github/workflows/pages.yml; dash.js and theme.css there are hand-written
+D3_URL = "https://cdn.jsdelivr.net/npm/d3@7.9.2/dist/d3.min.js"  # the artifact runtime also gives pages d3 v7
+SCRIPT_URL = "https://github.com/objones25/llm-from-scratch-v2/blob/{commit}/scripts/health_report.py"
+
+
+def site_page(
+    page: str, datasets: Mapping[str, tuple[str, str, str]], sources: Mapping[str, str], *, commit: str
+) -> str:
+    """The dashboard page as a standalone document, with a footer naming where every dataset came from."""
+    body = "\n".join(line for line in page.splitlines() if not line.startswith('<meta name="dash-'))
+    script = html.escape(SCRIPT_URL.format(commit=commit))
+    rows = "\n".join(
+        f'<tr><td><a href="data/{html.escape(name)}.json">{html.escape(title)}</a></td>'
+        f"<td>{html.escape(description)}</td><td>{html.escape(sources.get(name, ''))}</td></tr>"
+        for name, (title, description, _) in datasets.items()
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(DASHBOARD_TITLE)}</title>
+<link rel="stylesheet" href="theme.css">
+<script src="{D3_URL}"></script>
+<script src="dash.js"></script>
+</head>
+<body>
+<div id="dash-root">
+{body}
+<details class="site-sources">
+<summary>Where every number comes from</summary>
+<p>Each dataset below is a JSON file made by <a href="{script}">scripts/health_report.py</a> (commit <code>{commit[:12]}</code>) from the W&amp;B runs, evaluation files and billing records it names.</p>
+<table><thead><tr><th>Dataset</th><th>What it holds</th><th>Sources</th></tr></thead>
+<tbody>
+{rows}
+</tbody></table>
+</details>
+</div>
+</body>
+</html>
+"""
+
+
+def write_site(directory: Path, site: Path, *, commit: str) -> None:
+    """Copy every built dataset into site/data (without the embedded script) and write site/index.html."""
+    sets = DATASETS | BEHAVIOUR_DATASETS | STORY_DATASETS
+    out = directory / "out"
+    missing = [name for name in sets if not (out / f"{name}.json").exists()]
+    if missing:
+        raise FileNotFoundError(f"run build first; {out} lacks datasets: {', '.join(missing)}")
+    (site / "data").mkdir(parents=True, exist_ok=True)
+    sources = {}
+    for name in sets:
+        body = json.loads((out / f"{name}.json").read_text())
+        # The page links the script once instead; each file would otherwise carry its 80 KB of source.
+        body["meta"] = [m for m in body["meta"] if m.get("type") != "code"]
+        sources[name] = next((str(m["value"]) for m in body["meta"] if m["label"] == "Sources"), "")
+        (site / "data" / f"{name}.json").write_text(
+            json.dumps(body, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+        )
+    (site / "data" / "index.json").write_text(json.dumps(list(sets)))
+    (site / "index.html").write_text(site_page(PAGE.read_text(), sets, sources, commit=commit))
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("fetch", "build", "docs"):
+    for name in ("fetch", "build", "docs", "site"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--dir", type=Path, default=DEFAULT_DIR)
         if name == "fetch":
             cmd.add_argument("--run", default=DEFAULT_RUN, help="the new pretraining run, entity/project/id")
             cmd.add_argument("--sft", default=DEFAULT_SFT_RUN, help="the new SFT run, entity/project/id")
+            cmd.add_argument("--distill", default=DEFAULT_DISTILL_RUN, help="the distill run, entity/project/id")
+        if name == "site":
+            cmd.add_argument("--out", type=Path, default=SITE, help="the folder GitHub Pages serves")
         if name == "docs":
             cmd.add_argument("--blobs", type=Path, required=True, help='JSON object {dataset: "/_blob/..."}')
     args = parser.parse_args(argv)
     if args.command == "fetch":
-        _fetch(args.run, args.sft, args.dir)
+        _fetch(args.run, args.sft, args.dir, args.distill)
     elif args.command == "build":
         _build(args.dir)
+    elif args.command == "site":
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=REPO, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        write_site(args.dir, args.out, commit=commit)
+        print(f"wrote {args.out}/index.html and its datasets from commit {commit[:12]}")
     else:
         _docs(args.dir, args.blobs)
 

@@ -290,9 +290,10 @@ def test_build_refuses_an_unknown_gpu(runs: "hr.Runs") -> None:
 
 
 def test_dataset_documents_point_at_their_uploads(tmp_path: Path) -> None:
-    blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(hr.DATASETS)}
+    every = hr.DATASETS | hr.BEHAVIOUR_DATASETS | hr.STORY_DATASETS
+    blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(every)}
     docs = hr.dataset_documents(blobs, updated_at="2026-12-23T20:00:00+00:00")
-    assert set(docs) == {f"datasets/{n}" for n in hr.DATASETS}
+    assert set(docs) == {f"datasets/{n}" for n in every}
     for name, doc in docs.items():
         src = doc["source"]
         assert src["url"] == blobs[name.split("/")[1]]
@@ -390,3 +391,316 @@ def test_sft_old_point_is_missing_when_the_old_run_saw_fewer_tokens(runs: "hr.Ru
     row = hr.build(dataclasses.replace(runs, sft=dataclasses.replace(runs.sft, old_history=short)))["sft_summary"][0]
     assert row["old_val_at_new_tokens"] is None
     assert row["old_gain_after_new_tokens"] is None
+
+
+# --- behaviour: the side-by-side comparison --------------------------------------------------------------------
+
+B_PROMPTS = ["Say hi.", "Count to two."]
+
+
+def _compare_file(
+    name: str, answers: list[tuple[list[str], bool]], *, teacher_sha: str = "t" * 64
+) -> dict[str, object]:
+    rows = []
+    for prompt, (tokens, stopped) in zip(B_PROMPTS, answers, strict=True):
+        rows.append(
+            {
+                "prompt": prompt,
+                "answer": "".join(tokens),
+                "stopped": stopped,
+                "tokens": tokens,
+                "logprob": [-0.1234] * len(tokens),
+                "entropy": [0.5] * len(tokens),
+                "top": [[[t, -0.1234], ["x", -3.0], [None, -4.0]] for t in tokens],
+                "teacher_tokens": ["Hi", "!", "\n"],
+                "teacher_logprob": [-1.0, -2.0, -0.5, -0.25],
+            }
+        )
+    return {
+        "name": name,
+        "weights_sha256": name * 4,
+        "tokenizer_sha256": "k" * 64,
+        "git_commit": "c" * 40,
+        "prompts_sha256": "p" * 64,
+        "teacher_sha256": teacher_sha,
+        "max_new_tokens": 256,
+        "summary": {"teacher_nll": 0.9375, "stopped": sum(s for _, s in answers), "mean_entropy": 0.5},
+        "answers": rows,
+    }
+
+
+def _chat_file(arc: float) -> dict[str, object]:
+    bench = {"score": arc, "interval": [arc - 0.02, arc + 0.02], "chance": 0.25, "n": 100}
+    return {
+        "benchmarks": {"arc_easy": bench, "hellaswag": bench, "piqa": bench},
+        "losses": {"smoltalk_loss": {"value": 1.1}},
+        "weights_sha256": "w" * 64,
+    }
+
+
+@pytest.fixture
+def behaviour_dir(tmp_path: Path) -> Path:
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "teacher").mkdir()
+    teacher = [{"prompt": p, "answer": "Hi!", "finish_reason": "stop", "n_tokens": 2} for p in B_PROMPTS]
+    (tmp_path / "teacher" / "comparison.json").write_text(json.dumps(teacher))
+    sha = hr.hashlib.sha256((tmp_path / "teacher" / "comparison.json").read_bytes()).hexdigest()
+    files = {
+        "old": _compare_file("old", [(["Hello", " there"], True), (["one", " one", " one"], False)], teacher_sha=sha),
+        "sft": _compare_file("sft", [(["Hi", " there"], True), (["one", ",", " two"], True)], teacher_sha=sha),
+    }
+    for name, body in files.items():
+        (tmp_path / "eval" / f"compare-{name}.json").write_text(json.dumps(body))
+    (tmp_path / "eval" / "chat-old.json").write_text(json.dumps(_chat_file(0.44)))
+    (tmp_path / "eval" / "chat.json").write_text(json.dumps(_chat_file(0.48)))
+    return tmp_path
+
+
+def test_behaviour_has_a_row_per_model_with_its_benchmarks_and_the_teacher_last(behaviour_dir: Path) -> None:
+    data = hr.behaviour(behaviour_dir)
+
+    models = data["behaviour_models"]
+    assert [m["model"] for m in models] == ["old", "sft", "teacher"]
+    old = models[0]
+    assert old["arc_easy"] == pytest.approx(0.44)
+    assert old["arc_easy_lo"] == pytest.approx(0.42)
+    assert old["arc_easy_chance"] == pytest.approx(0.25)
+    assert old["smoltalk_loss"] == pytest.approx(1.1)
+    assert old["teacher_nll"] == pytest.approx(0.9375)
+    assert old["finished"] == 1
+    assert old["source"] == "eval/compare-old.json, eval/chat-old.json"
+    assert models[2]["finished"] == 2
+    assert models[2]["arc_easy"] is None
+
+
+def test_behaviour_measures_how_long_each_answer_agrees_with_the_teachers(behaviour_dir: Path) -> None:
+    prompts = hr.behaviour(behaviour_dir)["behaviour_prompts"]
+
+    assert [p["i"] for p in prompts] == [0, 1]
+    assert prompts[0]["old_agree"] == 0
+    assert prompts[0]["sft_agree"] == 1  # "Hi" matches, then " there" differs from "!"
+    assert prompts[0]["old_nll"] == pytest.approx(0.9375)
+    assert prompts[1]["old_stopped"] is False
+    assert prompts[1]["teacher_tokens"] == 3
+
+
+def test_behaviour_tokens_keep_each_answer_and_the_teacher_scored_by_each_model(behaviour_dir: Path) -> None:
+    tokens = hr.behaviour(behaviour_dir)["behaviour_tokens"]
+
+    assert [(r["i"], r["model"]) for r in tokens] == [
+        (0, "old"),
+        (0, "sft"),
+        (0, "teacher"),
+        (1, "old"),
+        (1, "sft"),
+        (1, "teacher"),
+    ]
+    old = tokens[0]
+    assert old["t"] == ["Hello", " there"]
+    assert old["lp"] == pytest.approx([-0.12, -0.12])
+    assert [t for t, _ in old["alt"][0]] == ["x", None]  # the chosen token is not repeated
+    assert [lp for _, lp in old["alt"][0]] == pytest.approx([-3.0, -4.0])
+    assert old["tlp"] == pytest.approx([-1.0, -2.0, -0.5, -0.25])
+    assert tokens[2]["t"] == ["Hi", "!", "\n"]
+
+
+def test_behaviour_refuses_files_made_from_a_different_teacher_file(behaviour_dir: Path) -> None:
+    path = behaviour_dir / "eval" / "compare-sft.json"
+    body = json.loads(path.read_text())
+    body["teacher_sha256"] = "0" * 64
+    path.write_text(json.dumps(body))
+
+    with pytest.raises(ValueError, match="teacher"):
+        hr.behaviour(behaviour_dir)
+
+
+def test_behaviour_needs_the_old_and_new_models(behaviour_dir: Path) -> None:
+    (behaviour_dir / "eval" / "compare-sft.json").unlink()
+
+    with pytest.raises(FileNotFoundError, match="compare-sft"):
+        hr.behaviour(behaviour_dir)
+
+
+def test_repeats_counts_an_answer_with_an_eight_token_run_seen_three_times() -> None:
+    loop = ["a", "b", "c", "d", "e", "f", "g", "h"] * 3
+    assert hr.repeats_itself(loop) is True
+    assert hr.repeats_itself(loop[:16]) is False  # twice is not yet a loop
+    assert hr.repeats_itself([str(i) for i in range(40)]) is False
+
+
+def test_behaviour_counts_the_teacher_finished_only_within_the_students_token_limit(behaviour_dir: Path) -> None:
+    paths = [behaviour_dir / "eval" / f"compare-{name}.json" for name in ("old", "sft")]
+    [p.write_text(json.dumps(json.loads(p.read_text()) | {"max_new_tokens": 2})) for p in paths]
+
+    teacher = hr.behaviour(behaviour_dir)["behaviour_models"][-1]
+
+    assert teacher["finished"] == 0  # its answers are 3 tokens here, past the students' limit of 2
+    assert teacher["max_new_tokens"] == 2
+
+
+def test_behaviour_reports_how_many_answers_repeat_themselves(behaviour_dir: Path) -> None:
+    path = behaviour_dir / "eval" / "compare-old.json"
+    body = json.loads(path.read_text())
+    body["answers"][0]["tokens"] = ["x", "y", "z", "w", "v", "u", "t", "s"] * 3
+    body["answers"][0]["stopped"] = True
+    body["answers"][1]["tokens"] = ["x", "y", "z", "w", "v", "u", "t", "s"] * 3
+    body["answers"][1]["stopped"] = False
+    path.write_text(json.dumps(body))
+
+    models = hr.behaviour(behaviour_dir)["behaviour_models"]
+
+    assert [m["repeats"] for m in models] == [2, 0, 0]
+    assert [m["cut_looping"] for m in models] == [1, 0, 0]  # the looping answer that ended on its own is not cut
+
+
+# --- the story: costs, evaluation cross-checks and the distillation experiment ----------------------------------
+
+
+def _launch(stage: str, pod: str, start: str, end: str, outcome: str = "finished") -> list[dict[str, object]]:
+    return [
+        {"event": "intent", "stage": stage, "started_at": start, "max_cost_usd": 1.0},
+        {"event": "launch", "stage": stage, "pod_id": pod, "started_at": start, "price_usd_per_hour": 4.0},
+        {"event": "outcome", "pod_id": pod, "at": end, "outcome": outcome},
+    ]
+
+
+@pytest.fixture
+def story_dir(behaviour_dir: Path) -> Path:
+    d = behaviour_dir
+    rows = [
+        *_launch("prepare", "p1", "2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z", "gone"),
+        *_launch("prepare", "p2", "2026-12-22T11:00:00Z", "2026-12-22T12:00:00Z"),
+        *_launch("pretrain", "t1", "2026-12-22T12:00:00Z", "2026-12-23T12:00:00Z"),
+        *_launch("compare", "c1", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z"),
+    ]
+    (d / "launches.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    billing = {
+        "source": "RunPod billing API",
+        "read_at": "2026-12-24T11:00:00Z",
+        "pods": [
+            {"pod_id": "p1", "time_billed_ms": 1_800_000, "usd": 0.5},
+            {"pod_id": "p2", "time_billed_ms": 3_600_000, "usd": 1.0},
+            {"pod_id": "t1", "time_billed_ms": 36_000_000, "usd": 40.0},
+            {"pod_id": "t1", "time_billed_ms": 3_600_000, "usd": 4.0},
+            {"pod_id": "zz", "time_billed_ms": 60_000, "usd": 0.01},
+        ],
+        "storage_usd": 0.25,
+        "total_usd": 45.76,
+    }
+    (d / "billing.json").write_text(json.dumps(billing))
+    for name, value in (
+        ("old-protocol-new-fp32", 2.74386),
+        ("old-protocol-new-bf16", 2.74392),
+        ("old-protocol-old-fp32", 3.1714),
+    ):
+        (d / "eval" / f"{name}.json").write_text(json.dumps({"losses": {"old_protocol_loss": {"value": value}}}))
+    (d / "eval" / "base.json").write_text(
+        json.dumps({"losses": {"old_protocol_loss": {"value": 2.74386}, "packed_loss": {"value": 2.78640}}})
+    )
+    (d / "teacher" / "summary.json").write_text(
+        json.dumps(
+            {
+                "prompts_selected": 100,
+                "answers_kept": 90,
+                "generated_tokens_this_run": 9000,
+                "generating_s_this_run": 60.0,
+            }
+        )
+    )
+    return d
+
+
+def test_ledger_has_one_row_per_stage_with_billed_hours_and_dollars(story_dir: Path) -> None:
+    ledger = hr.ledger(story_dir / "launches.jsonl", story_dir / "billing.json")
+
+    by_stage = {r["stage"]: r for r in ledger}
+    assert [r["stage"] for r in ledger] == ["prepare", "pretrain", "compare", "unlisted pods", "storage"]
+    assert by_stage["prepare"]["attempts"] == 2
+    assert by_stage["prepare"]["usd"] == pytest.approx(1.5)
+    assert by_stage["prepare"]["billed_h"] == pytest.approx(1.5)
+    assert by_stage["pretrain"]["usd"] == pytest.approx(44.0)
+    assert by_stage["pretrain"]["started_at"] == "2026-12-22T12:00:00Z"
+    assert by_stage["pretrain"]["ended_at"] == "2026-12-23T12:00:00Z"
+    assert by_stage["compare"]["usd"] is None  # launched after the billing snapshot
+    assert by_stage["compare"]["wall_h"] == pytest.approx(0.5)
+    assert by_stage["unlisted pods"]["usd"] == pytest.approx(0.01)
+    assert by_stage["storage"]["usd"] == pytest.approx(0.25)
+
+
+def test_ledger_dollars_add_up_to_the_bill(story_dir: Path) -> None:
+    billing = json.loads((story_dir / "billing.json").read_text())
+    pods = [rec | {"usd": rec["usd"] + 0.00444} for rec in billing["pods"]]  # amounts 4 significant figures round away
+    billing["pods"] = pods
+    (story_dir / "billing.json").write_text(json.dumps(billing))
+
+    ledger = hr.ledger(story_dir / "launches.jsonl", story_dir / "billing.json")
+
+    expected = sum(r["usd"] for r in pods) + billing["storage_usd"]
+    assert sum(r["usd"] for r in ledger if r["usd"] is not None) == pytest.approx(expected, abs=1e-3)
+
+
+def test_crosschecks_compare_the_evaluate_stage_with_the_training_logs(story_dir: Path) -> None:
+    checks = {
+        r["check"]: r
+        for r in hr.crosschecks(story_dir, logged_old_protocol=2.74392, logged_packed=2.78646, old_final=2.7992)
+    }
+
+    rescore = checks["new base model, old protocol: evaluate against W&B"]
+    assert rescore["measured"] == pytest.approx(2.74386)
+    assert rescore["difference"] == pytest.approx(-0.00006)
+    assert rescore["verdict"] == "agrees"
+    assert checks["new base model, bf16 against fp32"]["difference"] == pytest.approx(0.00006)
+    assert checks["old published checkpoint, old protocol"]["verdict"] == "not comparable"
+
+
+# --- the GitHub Pages copy ---------------------------------------------------------------------------------------
+
+
+def _built(tmp_path: Path, names: list[str]) -> Path:
+    out = tmp_path / "work" / "out"
+    out.mkdir(parents=True)
+    code = {"label": "health_report.py", "value": "print('x')", "type": "code", "lang": "python"}
+    [
+        (out / f"{n}.json").write_text(
+            json.dumps({"rows": [{"a": 1}], "meta": [{"label": "Sources", "value": "W&B x"}, code]})
+        )
+        for n in names
+    ]
+    return tmp_path / "work"
+
+
+def test_site_page_wraps_the_dashboard_page_and_lists_every_dataset_with_its_source() -> None:
+    page = '<meta name="dash-one-writer">\n<meta name="dash-form" content="dashboard">\n<div class="th-page">hi</div>'
+    sets = {"headline": ("Headline <numbers>", "What it is", "one row")}
+
+    html = hr.site_page(page, sets, {"headline": "W&B 4604b39f"}, commit="c" * 40)
+
+    assert html.startswith("<!DOCTYPE html>")
+    assert '<div id="dash-root">' in html
+    assert '<div class="th-page">hi</div>' in html
+    assert "dash-one-writer" not in html  # the artifact runtime's own markers mean nothing on Pages
+    assert "Headline &lt;numbers&gt;" in html  # titles are escaped
+    assert 'href="data/headline.json"' in html
+    assert "W&amp;B 4604b39f" in html
+    assert "scripts/health_report.py" in html
+    assert "c" * 40 in html
+
+
+def test_site_writes_each_dataset_without_the_embedded_script(tmp_path: Path) -> None:
+    names = list(hr.DATASETS | hr.BEHAVIOUR_DATASETS | hr.STORY_DATASETS)
+    work = _built(tmp_path, names)
+    site = tmp_path / "site"
+
+    hr.write_site(work, site, commit="c" * 40)
+
+    body = json.loads((site / "data" / "headline.json").read_text())
+    assert body == {"rows": [{"a": 1}], "meta": [{"label": "Sources", "value": "W&B x"}]}
+    assert sorted(json.loads((site / "data" / "index.json").read_text())) == sorted(names)
+    assert (site / "index.html").read_text().count('href="data/') == len(names)
+
+
+def test_site_refuses_a_build_missing_a_dataset(tmp_path: Path) -> None:
+    work = _built(tmp_path, ["headline"])
+
+    with pytest.raises(FileNotFoundError, match="checks"):
+        hr.write_site(work, tmp_path / "site", commit="c" * 40)
