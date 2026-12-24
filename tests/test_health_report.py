@@ -290,7 +290,7 @@ def test_build_refuses_an_unknown_gpu(runs: "hr.Runs") -> None:
 
 
 def test_dataset_documents_point_at_their_uploads(tmp_path: Path) -> None:
-    every = hr.DATASETS | hr.BEHAVIOUR_DATASETS
+    every = hr.DATASETS | hr.BEHAVIOUR_DATASETS | hr.STORY_DATASETS
     blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(every)}
     docs = hr.dataset_documents(blobs, updated_at="2026-12-23T20:00:00+00:00")
     assert set(docs) == {f"datasets/{n}" for n in every}
@@ -464,6 +464,7 @@ def test_behaviour_has_a_row_per_model_with_its_benchmarks_and_the_teacher_last(
     old = models[0]
     assert old["arc_easy"] == pytest.approx(0.44)
     assert old["arc_easy_lo"] == pytest.approx(0.42)
+    assert old["arc_easy_chance"] == pytest.approx(0.25)
     assert old["smoltalk_loss"] == pytest.approx(1.1)
     assert old["teacher_nll"] == pytest.approx(0.9375)
     assert old["finished"] == 1
@@ -518,3 +519,135 @@ def test_behaviour_needs_the_old_and_new_models(behaviour_dir: Path) -> None:
 
     with pytest.raises(FileNotFoundError, match="compare-sft"):
         hr.behaviour(behaviour_dir)
+
+
+def test_repeats_counts_an_answer_with_an_eight_token_run_seen_three_times() -> None:
+    loop = ["a", "b", "c", "d", "e", "f", "g", "h"] * 3
+    assert hr.repeats_itself(loop) is True
+    assert hr.repeats_itself(loop[:16]) is False  # twice is not yet a loop
+    assert hr.repeats_itself([str(i) for i in range(40)]) is False
+
+
+def test_behaviour_counts_the_teacher_finished_only_within_the_students_token_limit(behaviour_dir: Path) -> None:
+    paths = [behaviour_dir / "eval" / f"compare-{name}.json" for name in ("old", "sft")]
+    [p.write_text(json.dumps(json.loads(p.read_text()) | {"max_new_tokens": 2})) for p in paths]
+
+    teacher = hr.behaviour(behaviour_dir)["behaviour_models"][-1]
+
+    assert teacher["finished"] == 0  # its answers are 3 tokens here, past the students' limit of 2
+    assert teacher["max_new_tokens"] == 2
+
+
+def test_behaviour_reports_how_many_answers_repeat_themselves(behaviour_dir: Path) -> None:
+    path = behaviour_dir / "eval" / "compare-old.json"
+    body = json.loads(path.read_text())
+    body["answers"][0]["tokens"] = ["x", "y", "z", "w", "v", "u", "t", "s"] * 3
+    body["answers"][0]["stopped"] = True
+    body["answers"][1]["tokens"] = ["x", "y", "z", "w", "v", "u", "t", "s"] * 3
+    body["answers"][1]["stopped"] = False
+    path.write_text(json.dumps(body))
+
+    models = hr.behaviour(behaviour_dir)["behaviour_models"]
+
+    assert [m["repeats"] for m in models] == [2, 0, 0]
+    assert [m["cut_looping"] for m in models] == [1, 0, 0]  # the looping answer that ended on its own is not cut
+
+
+# --- the story: costs, evaluation cross-checks and the distillation experiment ----------------------------------
+
+
+def _launch(stage: str, pod: str, start: str, end: str, outcome: str = "finished") -> list[dict[str, object]]:
+    return [
+        {"event": "intent", "stage": stage, "started_at": start, "max_cost_usd": 1.0},
+        {"event": "launch", "stage": stage, "pod_id": pod, "started_at": start, "price_usd_per_hour": 4.0},
+        {"event": "outcome", "pod_id": pod, "at": end, "outcome": outcome},
+    ]
+
+
+@pytest.fixture
+def story_dir(behaviour_dir: Path) -> Path:
+    d = behaviour_dir
+    rows = [
+        *_launch("prepare", "p1", "2026-12-22T10:00:00Z", "2026-12-22T11:00:00Z", "gone"),
+        *_launch("prepare", "p2", "2026-12-22T11:00:00Z", "2026-12-22T12:00:00Z"),
+        *_launch("pretrain", "t1", "2026-12-22T12:00:00Z", "2026-12-23T12:00:00Z"),
+        *_launch("compare", "c1", "2026-12-24T10:00:00Z", "2026-12-24T10:30:00Z"),
+    ]
+    (d / "launches.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    billing = {
+        "source": "RunPod billing API",
+        "read_at": "2026-12-24T11:00:00Z",
+        "pods": [
+            {"pod_id": "p1", "time_billed_ms": 1_800_000, "usd": 0.5},
+            {"pod_id": "p2", "time_billed_ms": 3_600_000, "usd": 1.0},
+            {"pod_id": "t1", "time_billed_ms": 36_000_000, "usd": 40.0},
+            {"pod_id": "t1", "time_billed_ms": 3_600_000, "usd": 4.0},
+            {"pod_id": "zz", "time_billed_ms": 60_000, "usd": 0.01},
+        ],
+        "storage_usd": 0.25,
+        "total_usd": 45.76,
+    }
+    (d / "billing.json").write_text(json.dumps(billing))
+    for name, value in (
+        ("old-protocol-new-fp32", 2.74386),
+        ("old-protocol-new-bf16", 2.74392),
+        ("old-protocol-old-fp32", 3.1714),
+    ):
+        (d / "eval" / f"{name}.json").write_text(json.dumps({"losses": {"old_protocol_loss": {"value": value}}}))
+    (d / "eval" / "base.json").write_text(
+        json.dumps({"losses": {"old_protocol_loss": {"value": 2.74386}, "packed_loss": {"value": 2.78640}}})
+    )
+    (d / "teacher" / "summary.json").write_text(
+        json.dumps(
+            {
+                "prompts_selected": 100,
+                "answers_kept": 90,
+                "generated_tokens_this_run": 9000,
+                "generating_s_this_run": 60.0,
+            }
+        )
+    )
+    return d
+
+
+def test_ledger_has_one_row_per_stage_with_billed_hours_and_dollars(story_dir: Path) -> None:
+    ledger = hr.ledger(story_dir / "launches.jsonl", story_dir / "billing.json")
+
+    by_stage = {r["stage"]: r for r in ledger}
+    assert [r["stage"] for r in ledger] == ["prepare", "pretrain", "compare", "unlisted pods", "storage"]
+    assert by_stage["prepare"]["attempts"] == 2
+    assert by_stage["prepare"]["usd"] == pytest.approx(1.5)
+    assert by_stage["prepare"]["billed_h"] == pytest.approx(1.5)
+    assert by_stage["pretrain"]["usd"] == pytest.approx(44.0)
+    assert by_stage["pretrain"]["started_at"] == "2026-12-22T12:00:00Z"
+    assert by_stage["pretrain"]["ended_at"] == "2026-12-23T12:00:00Z"
+    assert by_stage["compare"]["usd"] is None  # launched after the billing snapshot
+    assert by_stage["compare"]["wall_h"] == pytest.approx(0.5)
+    assert by_stage["unlisted pods"]["usd"] == pytest.approx(0.01)
+    assert by_stage["storage"]["usd"] == pytest.approx(0.25)
+
+
+def test_ledger_dollars_add_up_to_the_bill(story_dir: Path) -> None:
+    billing = json.loads((story_dir / "billing.json").read_text())
+    pods = [rec | {"usd": rec["usd"] + 0.00444} for rec in billing["pods"]]  # amounts 4 significant figures round away
+    billing["pods"] = pods
+    (story_dir / "billing.json").write_text(json.dumps(billing))
+
+    ledger = hr.ledger(story_dir / "launches.jsonl", story_dir / "billing.json")
+
+    expected = sum(r["usd"] for r in pods) + billing["storage_usd"]
+    assert sum(r["usd"] for r in ledger if r["usd"] is not None) == pytest.approx(expected, abs=1e-3)
+
+
+def test_crosschecks_compare_the_evaluate_stage_with_the_training_logs(story_dir: Path) -> None:
+    checks = {
+        r["check"]: r
+        for r in hr.crosschecks(story_dir, logged_old_protocol=2.74392, logged_packed=2.78646, old_final=2.7992)
+    }
+
+    rescore = checks["new base model, old protocol: evaluate against W&B"]
+    assert rescore["measured"] == pytest.approx(2.74386)
+    assert rescore["difference"] == pytest.approx(-0.00006)
+    assert rescore["verdict"] == "agrees"
+    assert checks["new base model, bf16 against fp32"]["difference"] == pytest.approx(0.00006)
+    assert checks["old published checkpoint, old protocol"]["verdict"] == "not comparable"
