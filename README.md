@@ -27,6 +27,16 @@ uv run python scripts/health_report.py site    # site/index.html and site/data/
 
 `build` also reads files that `fetch` does not get: the evaluation and compare results in `.health_report/eval/` (`scripts/pull_eval.sh`), the teacher's `summary.json` and `comparison.json` in `.health_report/teacher/`, a copy of `.launches.jsonl` as `.health_report/launches.jsonl`, and RunPod's billing records as `.health_report/billing.json`.
 
+## The new models
+
+Each repo has the float32 weights, the tokenizer, a model card with its results, and code to load and run it with this project's `packedlm` package. None of them loads with Transformers' `AutoModel`.
+
+| Model | Hugging Face | What it is |
+|---|---|---|
+| Base | [objones25/llm-from-scratch-479m-v2-base](https://huggingface.co/objones25/llm-from-scratch-479m-v2-base) | Pretrained on packed FineWeb-Edu; continues text |
+| SFT | [objones25/llm-from-scratch-479m-v2-sft](https://huggingface.co/objones25/llm-from-scratch-479m-v2-sft) | The base model after one packed pass over SmolTalk; the chat model to use |
+| Distilled | [objones25/llm-from-scratch-479m-v2-distill](https://huggingface.co/objones25/llm-from-scratch-479m-v2-distill) | The SFT model fine-tuned on OLMo 2 1B Instruct's answers; an experiment that loops more |
+
 ## The old model
 
 - Weights: [objones25/llm-from-scratch-479m-v1](https://huggingface.co/objones25/llm-from-scratch-479m-v1) on Hugging Face.
