@@ -320,11 +320,13 @@
     </div>
 
     <div class="th-grid2" style="margin-top: var(--cds-gap-md)">
-      <div class="th-card" id="sft-versus-card" data-embeddable>
-        <h3>SFT validation loss by real tokens seen, old and new</h3>
-        <p class="th-note">Each run's validation loss as its own training code logged it. The old number is the old repo's val_loss, not computed by this repo, so the gap between the lines is not a like-for-like result; the evaluate stage scores both checkpoints with the same code. The old run's real tokens assume its rows were 43% full (design doc), an estimate.</p>
-        <div class="th-legend"><span data-sw="1">old SFT, val_loss</span><span data-sw="0">new SFT, val/smoltalk_loss</span></div>
-        <div class="th-chart" data-draw="sft_versus" data-source="sft_compare_val"></div>
+      <div class="th-card th-tablewrap" id="sft-runs-card" data-embeddable>
+        <h3>SFT validation loss, each run against itself</h3>
+        <p class="th-note">Each run's validation loss as its own training code logged it. The two runs used different validation code, so read each row on its own; the evaluate stage scores both checkpoints with the same code. The middle column is where each run stood after as many real tokens as the new run saw in total; for the old run that assumes its rows were 43% full (design doc), an estimate.</p>
+        <table class="th-table" aria-label="SFT validation loss per run">
+          <thead><tr><th>Run</th><th>First validation</th><th>At the new run's <span data-draw="sr_tok" data-source="sft_summary" data-field="real_tokens_b" data-row="0">—</span>B real tokens</th><th>End</th><th>Change, first to end</th><th>Change after that token count</th></tr></thead>
+          <tbody data-draw="sft_runs" data-source="sft_summary"></tbody>
+        </table>
       </div>
       <div class="th-card" id="sft-loss-card" data-embeddable>
         <h3>New SFT: train and validation loss</h3>
@@ -649,6 +651,27 @@
     });
   };
   dash.draw("checks", checksTable("checks"));
+  dash.draw("sr_tok", one("sft_summary", "real_tokens_b", (v) => d3.format(".2f")(+v)));
+  dash.draw("sft_runs", (tbody) => {
+    const d = dash.data("sft_summary");
+    tbody.replaceChildren();
+    if (d.status !== "ok" || !d.data.length) {
+      if (d.status === "error") { const td = tbody.insertRow().insertCell(); td.colSpan = 6; td.className = "th-fail"; td.textContent = "The SFT summary failed to load."; }
+      return;
+    }
+    const r = d.data[0];
+    const loss = (v) => (v == null ? "—" : fmt.loss(+v));
+    const change = (v) => (v == null ? "—" : d3.format("+.4f")(-v));
+    const at = (v, step) => `${loss(v)} (step ${fmt.int(+step)})`;
+    const rows = [
+      ["new SFT, val/smoltalk_loss", at(r.val_first, r.val_first_step), loss(r.val_final) + " (its end)", at(r.val_final, r.step), change(+r.val_first - +r.val_final), "—"],
+      ["old SFT, val_loss", at(r.old_val_first, r.old_val_first_step), loss(r.old_val_at_new_tokens), at(r.old_val_final, r.old_steps), change(+r.old_val_first - +r.old_val_final), change(r.old_gain_after_new_tokens)],
+    ];
+    rows.forEach((cells) => {
+      const tr = tbody.insertRow();
+      cells.forEach((c, i) => { const td = tr.insertCell(); if (i) td.className = "v"; td.textContent = c; });
+    });
+  });
   dash.draw("sft_checks", checksTable("sft_checks"));
 
   dash.draw("efftable", (tbody) => {
@@ -871,18 +894,6 @@
   };
   dash.draw("mem", memChart("system"));
   dash.draw("sft_mem", memChart("sft_system"));
-
-  dash.draw("sft_versus", (el) => {
-    if (!ok("sft_compare_val")) return failText(el, bad("sft_compare_val"));
-    const rows = num(dash.data("sft_compare_val").data, ["step", "real_tokens_b", "val_loss"]);
-    lineChart(el, {
-      label: "SFT validation loss by real tokens seen, old and new runs", xname: "real tokens (B)", xtip: d3.format(".2f"), xfmt: "~g", yfmt: d3.format(".2f"),
-      series: [
-        { rows: rows.filter((r) => r.run === "old"), x: "real_tokens_b", y: "val_loss", color: dash.colors[1], width: 2, dots: true, label: "old", fmt: fmt.loss },
-        { rows: rows.filter((r) => r.run === "new"), x: "real_tokens_b", y: "val_loss", color: dash.colors[0], width: 2, dots: true, label: "new", fmt: fmt.loss },
-      ],
-    });
-  });
 
   dash.draw("sft_loss", (el) => {
     if (!ok("sft_train", "sft_val")) return failText(el, bad("sft_train", "sft_val"));

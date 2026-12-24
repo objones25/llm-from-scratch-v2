@@ -184,7 +184,7 @@ DATASETS: dict[str, tuple[str, str, str]] = {
     ),
     "sft_compare_val": (
         "SFT: validation loss by real tokens, old and new",
-        "Old run val_loss and new run val/smoltalk_loss at each validation. Each run used its own validation code.",
+        "Old run val_loss and new run val/smoltalk_loss at each validation. Each run used its own validation code, so compare each run with itself.",
         f"one row per run and validation; old real tokens = step x positions per step x {OLD_SFT_FILL}",
     ),
     "sft_checks": (
@@ -879,9 +879,17 @@ def _sft(sft: SftRuns) -> dict[str, Rows]:
     )
     rate = float(cfg["dollars_per_hour"])
     old_hours = float(ot["_runtime"].max()) / 3600
-    old_last = int(max(ot.index.max(), ov.index.max()))  # its last validation follows its last logged train step
-    statuses = [c["status"] for c in out["sft_checks"]]
     last_step = int(t.index.max())
+    old_last = int(max(ot.index.max(), ov.index.max()))  # its last validation follows its last logged train step
+    new_tokens = last_step * positions * share
+    old_tokens = ov.index.to_numpy() * positions * OLD_SFT_FILL
+    # Each run against itself: where the old run stood when it had seen as many real tokens as the new run's total.
+    old_at_new = (
+        float(np.interp(new_tokens, old_tokens, ov.to_numpy()))
+        if old_tokens[0] <= new_tokens <= old_tokens[-1]
+        else None
+    )
+    statuses = [c["status"] for c in out["sft_checks"]]
     out["sft_summary"] = [
         {
             "step": last_step,
@@ -890,7 +898,7 @@ def _sft(sft: SftRuns) -> dict[str, Rows]:
             "val_first": sig(v[SFT_VAL].iloc[0]),
             "val_first_step": int(v.index[0]),
             "train_loss_ma100": sig(train_ma.iloc[-1]),
-            "real_tokens_b": sig(last_step * positions * share / 1e9, 4),
+            "real_tokens_b": sig(new_tokens / 1e9, 4),
             "hours": sig(float(t["_runtime"].max()) / 3600, 4),
             "spend_usd": sig(t["train/spend_usd"].iloc[-1], 4),
             "step_s": sig(new_step_s, 4),
@@ -898,6 +906,10 @@ def _sft(sft: SftRuns) -> dict[str, Rows]:
             "useful_mfu": sig(new_useful, 3),
             "old_steps": old_last,
             "old_val_final": sig(ov.iloc[-1]),
+            "old_val_first": sig(ov.iloc[0]),
+            "old_val_first_step": int(ov.index[0]),
+            "old_val_at_new_tokens": sig(old_at_new),
+            "old_gain_after_new_tokens": sig(old_at_new - float(ov.iloc[-1])) if old_at_new is not None else None,
             "old_real_tokens_b": sig(old_last * positions * OLD_SFT_FILL / 1e9, 4),
             "old_hours": sig(old_hours, 4),
             "old_usd_at_new_rate": sig(old_hours * rate, 4),

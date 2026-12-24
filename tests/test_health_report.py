@@ -133,7 +133,7 @@ def _system() -> pd.DataFrame:
 
 
 SFT_CONFIG = {**CONFIG, "throughput_baseline": None, "train": {**CONFIG["train"], "stage": "sft", "warmup_steps": 50}}
-OLD_SFT_STEPS = 6000
+OLD_SFT_STEPS = 8000  # long enough to pass the new run's real-token total at the old fill
 
 
 def _sft() -> "hr.SftRuns":
@@ -374,3 +374,19 @@ def test_sft_summary_gives_both_runs_final_numbers(built: dict[str, list[dict[st
     assert row["old_steps"] == OLD_SFT_STEPS
     assert row["old_useful_mfu"] == pytest.approx(row["old_mfu"] * hr.OLD_SFT_FILL, rel=1e-2)
     assert row["problems"] >= 1
+
+
+def test_sft_summary_reads_the_old_run_where_the_new_one_stopped(built: dict[str, list[dict[str, object]]]) -> None:
+    row = built["sft_summary"][0]
+    old_step = STEPS / hr.OLD_SFT_FILL  # same real tokens as the new run's last step
+    expected = 1.3 - 0.2 * old_step / OLD_SFT_STEPS  # the fixture's old curve is linear in step
+    assert row["old_val_at_new_tokens"] == pytest.approx(expected, rel=1e-4)
+    assert row["old_gain_after_new_tokens"] == pytest.approx(expected - 1.1, rel=1e-3)
+    assert row["old_val_first"] == pytest.approx(1.3 - 0.2 * VAL_EVERY / OLD_SFT_STEPS, rel=1e-4)
+
+
+def test_sft_old_point_is_missing_when_the_old_run_saw_fewer_tokens(runs: "hr.Runs") -> None:
+    short = runs.sft.old_history[runs.sft.old_history["_step"] <= 2000]
+    row = hr.build(dataclasses.replace(runs, sft=dataclasses.replace(runs.sft, old_history=short)))["sft_summary"][0]
+    assert row["old_val_at_new_tokens"] is None
+    assert row["old_gain_after_new_tokens"] is None
