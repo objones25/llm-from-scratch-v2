@@ -66,6 +66,21 @@
 .th-foot dl { font-size: var(--cds-font-size-caption); display: grid; grid-template-columns: max-content 1fr; gap: var(--cds-gap-xs) var(--cds-gap-md); }
 .th-foot dt { font-weight: var(--cds-font-weight-medium); }
 .th-foot dd { margin: 0; color: var(--color-fg-muted); }
+.bh-prompt { margin: 0 0 var(--cds-gap-sm); padding: var(--cds-pad-sm) var(--cds-pad-md); border-left: 3px solid var(--color-border-line); font-size: var(--cds-font-size-body); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 7.5em; overflow-y: auto; }
+.bh-cols { position: relative; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--cds-gap-md); }
+.bh-col { display: flex; flex-direction: column; gap: var(--cds-gap-xs); min-width: 0; }
+.bh-col h3 { margin: 0; font-size: var(--cds-font-size-body); font-weight: var(--cds-font-weight-medium); display: flex; align-items: center; gap: 6px; }
+.bh-col h3::before { content: ""; width: 10px; height: 10px; border-radius: 2px; background: var(--sw); flex: none; }
+.bh-stat { color: var(--color-fg-muted); font-size: var(--cds-font-size-caption); font-variant-numeric: tabular-nums; min-height: 1.4em; }
+.bh-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65; font-size: var(--cds-font-size-caption); height: 24em; overflow-y: auto; border: 1px solid var(--color-border-line); border-radius: var(--cds-radius); padding: var(--cds-pad-sm); background: var(--color-bg); }
+.bh-tok { border-radius: 2px; }
+.bh-tok.bh-leave { text-decoration: underline 2px; text-decoration-color: var(--color-fg); text-underline-offset: 3px; }
+.bh-endmark { display: inline-block; margin-left: 4px; padding: 0 6px; border-radius: 999px; border: 1px solid currentColor; font-size: 11px; line-height: 1.5; color: var(--color-fg-muted); white-space: nowrap; }
+.bh-endmark.cut { color: var(--color-warn); }
+.bh-spark svg { display: block; width: 100%; }
+.bh-scale { display: inline-block; width: 120px; height: 10px; border-radius: 2px; vertical-align: middle; border: 1px solid var(--color-border-line); background: linear-gradient(90deg, color-mix(in srgb, var(--color-warn) 70%, transparent), transparent); }
+.bh-best { font-weight: var(--cds-font-weight-medium); }
+@media (prefers-reduced-motion: reduce) { .bh-play { display: none; } }
 @media (max-width: 520px) { .th-foot dl { grid-template-columns: 1fr; } }
 @media print { .th-nav { display: none; } }
 </style>
@@ -80,7 +95,7 @@
   </header>
 
   <nav class="th-nav" aria-label="Sections">
-    <a href="#versus">Old vs new</a><a href="#forecast">Forecast</a><a href="#cost">Time and cost</a><a href="#checks">Checks</a><a href="#scan">Anomaly scan</a><a href="#blocks">Per-block health</a><a href="#loss">Loss and optimizer</a><a href="#system">System</a><a href="#sft">SFT</a>
+    <a href="#behaviour">Side by side</a><a href="#versus">Old vs new</a><a href="#forecast">Forecast</a><a href="#cost">Time and cost</a><a href="#checks">Checks</a><a href="#scan">Anomaly scan</a><a href="#blocks">Per-block health</a><a href="#loss">Loss and optimizer</a><a href="#system">System</a><a href="#sft">SFT</a>
   </nav>
 
   <div class="th-tiles" id="tiles">
@@ -110,6 +125,64 @@
       <div class="th-tile-sub">of <span data-draw="t_planned" data-source="headline" data-field="steps_planned" data-row="0">—</span> steps; spend <span data-draw="t_spend" data-source="summary" data-field="spend_usd" data-row="0">—</span> (W&amp;B train/spend_usd)</div>
     </div>
   </div>
+
+  <section class="th-section" id="behaviour">
+    <h2>Old, new and distilled models, side by side</h2>
+    <p class="th-sub">Every model's greedy answer to the same 200 comparison prompts (artifacts/comparison_prompts.json), traced token by token with <code>python -m packedlm.compare</code>, next to the teacher OLMo 2 1B Instruct's greedy answer (<code>python -m packedlm.teacher</code>). Benchmarks and SmolTalk loss come from <code>python -m packedlm.evaluate</code>. File names are in each dataset's details.</p>
+    <p class="th-lede" data-draw="b_lede" data-source="behaviour_models">—</p>
+
+    <div class="th-card th-tablewrap" id="behaviour-table-card" data-embeddable>
+      <h3>Scorecard</h3>
+      <p class="th-note">Benchmarks are accuracy with a 95% bootstrap interval (argmax of mean log-likelihood per answer token). Loss on the teacher's answers is each model's mean negative log-likelihood per token of OLMo's greedy answers, end token included: lower means it would more readily have said what the teacher said. Finished means the answer ended on its own within 256 new tokens. Entropy is the mean spread of the next-token distribution along the model's own answer, in nats.</p>
+      <table class="th-table" aria-label="Scores and behaviour per model">
+        <thead><tr><th>Model</th><th class="v">ARC-Easy</th><th class="v">HellaSwag</th><th class="v">PIQA</th><th class="v">SmolTalk loss</th><th class="v">Loss on teacher's answers</th><th class="v">Finished</th><th class="v">Mean tokens</th><th class="v">Mean entropy</th></tr></thead>
+        <tbody data-draw="b_table" data-source="behaviour_models"></tbody>
+      </table>
+    </div>
+
+    <div class="th-card" id="behaviour-replay-card" data-embeddable style="margin-top: var(--cds-gap-md)">
+      <h3>Watch them answer</h3>
+      <div class="th-controls">
+        <label for="bh-order">Prompts</label>
+        <select id="bh-order" class="dash-select" aria-label="Prompt order">
+          <option value="gain">most moved toward the teacher first</option>
+          <option value="old">old model furthest from the teacher first</option>
+          <option value="index">in file order</option>
+        </select>
+        <select id="bh-prompt" class="dash-select" aria-label="Prompt" style="max-width: 32ch"></select>
+        <span class="th-seg"><button type="button" id="bh-prev" aria-label="Previous prompt">◀</button><button type="button" id="bh-next" aria-label="Next prompt">▶</button></span>
+        <span class="th-seg bh-play"><button type="button" id="bh-playbtn" aria-pressed="false">Play</button><button type="button" id="bh-show">Show all</button></span>
+        <label class="bh-play" for="bh-speed">Speed</label>
+        <select id="bh-speed" class="dash-select bh-play" aria-label="Tokens per second">
+          <option value="12">12 tokens/s</option><option value="30" selected>30 tokens/s</option><option value="80">80 tokens/s</option>
+        </select>
+        <label for="bh-scorer">Teacher's answer shaded by</label>
+        <select id="bh-scorer" class="dash-select" aria-label="Model whose view shades the teacher's answer"></select>
+      </div>
+      <p class="th-note">All columns advance one token per tick, so a column that is still writing when the others stop is taking more tokens to answer. Shading is how unsure a model was: <span class="bh-scale" aria-hidden="true"></span> from a likely token (no shade) to an unlikely one (darkest). The students' columns are shaded by their own probability for each token they chose; the teacher's column by the probability the model picked above gave each of the teacher's tokens. An underline marks the first token where a student leaves the teacher's wording. The line under each column is entropy per token (the teacher's: surprise, −log p). Hover a token for the model's runner-up choices.</p>
+      <blockquote class="bh-prompt" data-draw="b_prompt" data-source="behaviour_prompts"></blockquote>
+      <div class="bh-cols" data-draw="b_replay" data-source="behaviour_tokens"></div>
+    </div>
+
+    <div class="th-grid2" style="margin-top: var(--cds-gap-md)">
+      <div class="th-card" id="behaviour-scatter-card" data-embeddable>
+        <h3>Per prompt: closer to the teacher than the old model?</h3>
+        <div class="th-controls">
+          <label for="bh-ymodel">Compare</label>
+          <select id="bh-ymodel" class="dash-select" aria-label="Model on the vertical axis"></select>
+          <label>with the old model</label>
+        </div>
+        <p class="th-note" data-draw="b_scatternote" data-source="behaviour_prompts">Each dot is a prompt.</p>
+        <div class="th-chart tall" data-draw="b_scatter" data-source="behaviour_prompts"></div>
+      </div>
+      <div class="th-card" id="behaviour-agree-card" data-embeddable>
+        <h3>How long each model keeps to the teacher's wording</h3>
+        <p class="th-note">For each prompt, the number of leading tokens of a model's greedy answer that are exactly the teacher's, in this model's tokenizer. The share of prompts on which a model matches at least that many tokens; further right means it follows the teacher for longer.</p>
+        <div class="th-legend" data-draw="b_agreelegend" data-source="behaviour_models"></div>
+        <div class="th-chart" data-draw="b_agree" data-source="behaviour_prompts"></div>
+      </div>
+    </div>
+  </section>
 
   <section class="th-section" id="versus">
     <h2>Old vs new: validation loss</h2>
@@ -1113,6 +1186,360 @@
         tip.show(mx, my, [["step", fmt.int(r.step)], ["gap", d3.format(".0f")(r.gap) + " s"], ["validation", r.val ? "yes" : "no"]]);
       })
       .on("pointerleave", () => tip.hide());
+  });
+})();
+</script>
+
+<script>
+(function () {
+  const { failText, fmt } = window.th;
+  const arr = (v) => (typeof v === "string" ? JSON.parse(v) : v);
+  const bool = (v) => v === true || v === "true";
+  const n = (v) => (v == null || v === "" ? null : +v);
+  const pfmt = d3.format(".0%"), lfmt = d3.format(".3f"), afmt = d3.format(".1%");
+  const S = { order: "gain", i: null, pos: Infinity, playing: false, speed: 30, scorer: null, ymodel: null };
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const colorOf = (models, name) => dash.colors[models.findIndex((m) => m.model === name) % dash.colors.length];
+  // Probability to shade: certain tokens stay clear, unlikely ones take up to 70% of the warning color.
+  const shade = (p) => (p >= 0.95 ? "" : `color-mix(in srgb, var(--color-warn) ${Math.round(Math.min(1, 1 - p) * 70)}%, transparent)`);
+
+  let cache = null;
+  function load() {
+    const ids = ["behaviour_models", "behaviour_prompts", "behaviour_tokens"];
+    const sets = ids.map((id) => dash.data(id));
+    const status = sets.map((d) => d.status).find((s) => s !== "ok");
+    if (status) return { status };
+    if (cache && cache.src === sets[2].data) return cache;
+    const models = sets[0].data.map((r) => ({ ...r }));
+    const students = models.filter((m) => m.model !== "teacher");
+    const byPrompt = new Map();
+    sets[2].data.forEach((r) => {
+      const i = +r.i;
+      if (!byPrompt.has(i)) byPrompt.set(i, {});
+      byPrompt.get(i)[r.model] = { t: arr(r.t), lp: r.lp && arr(r.lp), h: r.h && arr(r.h), alt: r.alt && arr(r.alt), stop: bool(r.stop), tlp: r.tlp && arr(r.tlp) };
+    });
+    const prompts = sets[1].data.map((r) => ({ ...r, i: +r.i }));
+    const last = students[students.length - 1].model;
+    if (S.scorer == null) S.scorer = last;
+    if (S.ymodel == null) S.ymodel = last;
+    cache = { status: "ok", src: sets[2].data, models, students, byPrompt, prompts, last };
+    return cache;
+  }
+
+  function ordered(c) {
+    const ps = [...c.prompts];
+    if (S.order === "gain") ps.sort((a, b) => (n(b.old_nll) - n(b[c.last + "_nll"])) - (n(a.old_nll) - n(a[c.last + "_nll"])));
+    if (S.order === "old") ps.sort((a, b) => n(b.old_nll) - n(a.old_nll));
+    return ps;
+  }
+
+  function fillControls(c) {
+    const pick = document.getElementById("bh-prompt");
+    const ps = ordered(c);
+    if (S.i == null) S.i = ps[0].i;
+    pick.replaceChildren(...ps.map((p, k) => {
+      const o = document.createElement("option");
+      o.value = p.i;
+      const text = String(p.prompt).replace(/\s+/g, " ");
+      o.textContent = `${k + 1}. ${text.length > 60 ? text.slice(0, 57) + "…" : text}`;
+      return o;
+    }));
+    pick.value = S.i;
+    for (const [id, key] of [["bh-scorer", "scorer"], ["bh-ymodel", "ymodel"]]) {
+      const sel = document.getElementById(id);
+      const opts = id === "bh-ymodel" ? c.students.filter((m) => m.model !== "old") : c.students;
+      if (sel.options.length !== opts.length) {
+        sel.replaceChildren(...opts.map((m) => { const o = document.createElement("option"); o.value = m.model; o.textContent = m.label; return o; }));
+      }
+      sel.value = S[key];
+    }
+  }
+
+  function setPrompt(i, play) {
+    S.i = i;
+    S.pos = play && !reduce ? 0 : Infinity;
+    S.playing = play && !reduce;
+    ["b_prompt", "b_replay"].forEach((k) => dash.draw(k));
+    if (S.playing) tick();
+  }
+
+  let lastFrame = null;
+  function tick(now) {
+    if (!S.playing) { lastFrame = null; return; }
+    if (now != null && lastFrame != null) S.pos += ((now - lastFrame) / 1000) * S.speed;
+    lastFrame = now ?? null;
+    const c = cache;
+    const longest = c ? Math.max(...Object.values(c.byPrompt.get(S.i) || {}).map((a) => a.t.length)) : 0;
+    if (S.pos >= longest) { S.pos = Infinity; S.playing = false; }
+    reveal();
+    document.getElementById("bh-playbtn").setAttribute("aria-pressed", String(S.playing));
+    document.getElementById("bh-playbtn").textContent = S.playing ? "Pause" : "Play";
+    if (S.playing) requestAnimationFrame(tick);
+  }
+
+  // Columns built by b_replay register here; reveal() shows tokens up to S.pos without rebuilding anything.
+  let columns = [];
+  function reveal() {
+    const upto = Math.floor(S.pos);
+    columns.forEach((col) => {
+      const k = Math.min(upto, col.spans.length);
+      for (let j = col.shown; j < k; j++) col.spans[j].hidden = false;
+      for (let j = k; j < col.shown; j++) col.spans[j].hidden = true;
+      if (k !== col.shown) col.text.scrollTop = col.text.scrollHeight;
+      col.shown = k;
+      col.end.hidden = k < col.spans.length;
+      col.stat(k);
+      col.head(k);
+    });
+  }
+
+  document.getElementById("bh-order").addEventListener("change", (e) => { S.order = e.target.value; const c = load(); if (c.status === "ok") { S.i = ordered(c)[0].i; fillControls(c); setPrompt(S.i, true); } });
+  document.getElementById("bh-prompt").addEventListener("change", (e) => setPrompt(+e.target.value, true));
+  const step = (d) => { const c = load(); if (c.status !== "ok") return; const ps = ordered(c); const k = ps.findIndex((p) => p.i === S.i); const next = ps[(k + d + ps.length) % ps.length]; document.getElementById("bh-prompt").value = next.i; setPrompt(next.i, true); };
+  document.getElementById("bh-prev").addEventListener("click", () => step(-1));
+  document.getElementById("bh-next").addEventListener("click", () => step(1));
+  document.getElementById("bh-playbtn").addEventListener("click", () => {
+    if (S.playing) { S.playing = false; tick(); return; }
+    if (S.pos === Infinity) S.pos = 0;
+    S.playing = true;
+    tick();
+  });
+  document.getElementById("bh-show").addEventListener("click", () => { S.playing = false; S.pos = Infinity; tick(); });
+  document.getElementById("bh-speed").addEventListener("change", (e) => { S.speed = +e.target.value; });
+  document.getElementById("bh-scorer").addEventListener("change", (e) => { S.scorer = e.target.value; dash.draw("b_replay"); });
+  document.getElementById("bh-ymodel").addEventListener("change", (e) => { S.ymodel = e.target.value; ["b_scatter", "b_scatternote"].forEach((k) => dash.draw(k)); });
+
+  dash.draw("b_lede", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    const parts = c.students.map((m) => `${m.label} ${lfmt(n(m.teacher_nll))}`);
+    const best = c.students.reduce((a, b) => (n(b.arc_easy) > n(a.arc_easy) ? b : a));
+    el.textContent = `Loss per token on the teacher's answers: ${parts.join(", ")}. ` +
+      `Answers that ended on their own within 256 tokens: ${c.students.map((m) => `${m.label} ${m.finished} of ${m.answers}`).join(", ")}; the teacher ${c.models.at(-1).finished} of ${c.models.at(-1).answers}. ` +
+      `Best ARC-Easy: ${best.label} at ${afmt(n(best.arc_easy))}.` +
+      (c.students.some((m) => m.model === "distill") ? "" : " The distilled model is not traced yet; its column appears once the compare stage has run.");
+  });
+
+  dash.draw("b_table", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    const cols = [
+      ["arc_easy", true, afmt], ["hellaswag", true, afmt], ["piqa", true, afmt],
+      ["smoltalk_loss", false, lfmt], ["teacher_nll", false, lfmt], ["finished", true, null], ["mean_tokens", null, d3.format(".0f")], ["mean_entropy", null, lfmt],
+    ];
+    const bestOf = {};
+    cols.forEach(([k, high]) => {
+      if (high == null) return;
+      const vals = c.students.map((m) => n(m[k])).filter((v) => v != null);
+      bestOf[k] = high ? Math.max(...vals) : Math.min(...vals);
+    });
+    el.replaceChildren(...c.models.map((m) => {
+      const tr = document.createElement("tr");
+      const name = document.createElement("td");
+      name.textContent = m.label;
+      name.style.setProperty("border-left", `4px solid ${colorOf(c.models, m.model)}`);
+      tr.append(name);
+      cols.forEach(([k, , f]) => {
+        const td = document.createElement("td");
+        td.className = "v";
+        const v = n(m[k]);
+        if (v == null) td.textContent = "—";
+        else if (k === "finished") td.textContent = `${v} of ${m.answers}`;
+        else if (["arc_easy", "hellaswag", "piqa"].includes(k)) td.textContent = `${f(v)} (${afmt(n(m[k + "_lo"]))}–${afmt(n(m[k + "_hi"]))})`;
+        else td.textContent = f(v);
+        if (m.model !== "teacher" && bestOf[k] === v) td.classList.add("bh-best");
+        tr.append(td);
+      });
+      tr.title = m.source;
+      return tr;
+    }));
+  });
+
+  dash.draw("b_prompt", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    fillControls(c);
+    const p = c.prompts.find((q) => q.i === S.i);
+    el.textContent = p.prompt;
+  });
+
+  dash.draw("b_replay", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    fillControls(c);
+    const answers = c.byPrompt.get(S.i);
+    const teacher = answers.teacher;
+    const scorer = answers[S.scorer];
+    const tip = (() => {
+      el.replaceChildren();
+      const t = document.createElement("div");
+      t.className = "th-tip";
+      t.hidden = true;
+      el.append(t);
+      return t;
+    })();
+    const showTip = (ev, lines) => {
+      tip.replaceChildren(...lines.map(([k, v]) => { const row = document.createElement("div"); const a = document.createElement("span"); a.className = "k"; a.textContent = k + " "; const b = document.createElement("span"); b.textContent = v; row.append(a, b); return row; }));
+      tip.hidden = false;
+      const box = el.getBoundingClientRect(), r = ev.target.getBoundingClientRect();
+      tip.style.left = Math.min(Math.max(0, r.left - box.left), box.width - tip.offsetWidth) + "px";
+      tip.style.top = (r.bottom - box.top + 4) + "px";
+    };
+    const visible = (s) => JSON.stringify(s).slice(1, -1);
+    const longest = Math.max(...c.models.map((m) => (answers[m.model] ? answers[m.model].t.length : 0)));
+    columns = [];
+    c.models.forEach((m) => {
+      const a = answers[m.model];
+      if (!a) return;
+      const isTeacher = m.model === "teacher";
+      const col = document.createElement("div");
+      col.className = "bh-col";
+      const h = document.createElement("h3");
+      h.style.setProperty("--sw", colorOf(c.models, m.model));
+      h.textContent = m.label;
+      const stat = document.createElement("div");
+      stat.className = "bh-stat";
+      const text = document.createElement("div");
+      text.className = "bh-text";
+      text.setAttribute("aria-label", `${m.label}'s answer`);
+      const probs = isTeacher ? scorer.tlp.slice(0, a.t.length).map(Math.exp) : a.lp.map(Math.exp);
+      let leave = -1;
+      if (!isTeacher) { leave = a.t.findIndex((tok, j) => tok !== teacher.t[j]); }
+      const spans = a.t.map((tok, j) => {
+        const s = document.createElement("span");
+        s.className = "bh-tok" + (j === leave ? " bh-leave" : "");
+        s.textContent = tok;
+        s.style.background = shade(probs[j]);
+        s.hidden = true;
+        s.addEventListener("pointerenter", (ev) => {
+          const lines = [["token", `"${visible(tok)}"`], [isTeacher ? `p under ${c.models.find((q) => q.model === S.scorer).label}` : "p", pfmt(probs[j])]];
+          if (!isTeacher) {
+            lines.push(["entropy", lfmt(a.h[j]) + " nats"]);
+            a.alt[j].forEach(([alt, lp], k) => lines.push([`runner-up ${k + 1}`, `${alt == null ? "end of answer" : `"${visible(alt)}"`} ${pfmt(Math.exp(lp))}`]));
+            if (j === leave) lines.push(["teacher wrote", teacher.t[j] == null ? "nothing (it had ended)" : `"${visible(teacher.t[j])}"`]);
+          }
+          showTip(ev, lines);
+        });
+        s.addEventListener("pointerleave", () => { tip.hidden = true; });
+        return s;
+      });
+      const end = document.createElement("span");
+      const finished = isTeacher || a.stop;
+      end.className = "bh-endmark" + (finished ? "" : " cut");
+      end.textContent = finished ? `ended · ${a.t.length} tokens` : `cut at ${a.t.length} tokens`;
+      if (isTeacher) end.textContent += ` · p(end) ${pfmt(Math.exp(scorer.tlp.at(-1)))}`;
+      end.hidden = true;
+      text.append(...spans, end);
+      const spark = document.createElement("div");
+      spark.className = "bh-spark";
+      const series = isTeacher ? scorer.tlp.slice(0, a.t.length).map((x) => -x) : a.h;
+      const W = 300, H = 36;
+      const x = d3.scaleLinear().domain([0, Math.max(1, longest - 1)]).range([1, W - 1]);
+      const y = d3.scaleLinear().domain([0, Math.max(4, d3.max(series) || 0)]).range([H - 2, 2]);
+      const svg = d3.select(spark).append("svg").attr("viewBox", `0 0 ${W} ${H}`).attr("preserveAspectRatio", "none").attr("height", H)
+        .attr("role", "img").attr("aria-label", isTeacher ? "Surprise per token of the teacher's answer" : `Entropy per token of ${m.label}'s answer`);
+      svg.append("path").datum(series).attr("fill", "none").style("stroke", colorOf(c.models, m.model)).attr("stroke-width", 1).attr("vector-effect", "non-scaling-stroke")
+        .attr("d", d3.line().x((_, j) => x(j)).y((v) => y(v)));
+      const head = svg.append("line").attr("y1", 0).attr("y2", H).style("stroke", "var(--color-fg-muted)").attr("vector-effect", "non-scaling-stroke");
+      col.append(h, stat, text, spark);
+      el.append(col);
+      const cum = d3.cumsum(probs);
+      columns.push({
+        spans, text, end, shown: 0,
+        stat: (k) => {
+          const shownMean = k ? cum[k - 1] / k : null;
+          stat.textContent = `${k} tokens` + (shownMean == null ? "" : ` · mean p ${pfmt(shownMean)}`) + (isTeacher ? ` (under ${c.models.find((q) => q.model === S.scorer).label})` : "");
+        },
+        head: (k) => head.attr("x1", x(Math.max(0, k - 1))).attr("x2", x(Math.max(0, k - 1))).attr("opacity", k ? 1 : 0),
+      });
+    });
+    reveal();
+  });
+
+  dash.draw("b_scatternote", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    const ys = c.prompts.map((p) => [n(p.old_nll), n(p[S.ymodel + "_nll"])]);
+    const below = ys.filter(([a, b]) => b < a).length;
+    const label = c.students.find((m) => m.model === S.ymodel).label;
+    el.textContent = `Each dot is a prompt: the old model's loss per token on the teacher's answer across, ${label}'s up. Below the diagonal, ${label} finds the teacher's answer more likely than the old model does: ${below} of ${ys.length} prompts. Click a dot to watch that prompt above.`;
+  });
+
+  dash.draw("b_scatter", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    const rows = c.prompts.map((p) => ({ i: p.i, prompt: p.prompt, x: n(p.old_nll), y: n(p[S.ymodel + "_nll"]) }));
+    const w = Math.max(240, el.clientWidth || 300), h = 360;
+    el.replaceChildren();
+    const left = 40, bottom = 34, top = 8, right = 10;
+    const hi = d3.max(rows, (r) => Math.max(r.x, r.y)) * 1.05;
+    const x = d3.scaleLinear().domain([0, hi]).range([left, w - right]);
+    const y = d3.scaleLinear().domain([0, hi]).range([h - bottom, top]);
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", "Per-prompt loss on the teacher's answer, old model against the chosen model");
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - right)).tickFormat(""));
+    svg.append("line").attr("x1", x(0)).attr("y1", y(0)).attr("x2", x(hi)).attr("y2", y(hi)).style("stroke", "var(--color-fg-muted)").attr("stroke-dasharray", "4 3");
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - bottom})`).call(d3.axisBottom(x).ticks(5));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5));
+    svg.append("text").attr("class", "lbl").attr("x", w - right).attr("y", h - 4).attr("text-anchor", "end").text("old model: loss per token on the teacher's answer");
+    const tip = (() => { const t = document.createElement("div"); t.className = "th-tip"; t.hidden = true; el.append(t); return t; })();
+    const color = colorOf(c.models, S.ymodel);
+    svg.append("g").selectAll("circle").data(rows).join("circle")
+      .attr("cx", (r) => x(r.x)).attr("cy", (r) => y(r.y)).attr("r", (r) => (r.i === S.i ? 6 : 3.5))
+      .style("fill", (r) => (r.y < r.x ? color : "var(--color-fg-muted)")).attr("fill-opacity", 0.75)
+      .style("stroke", (r) => (r.i === S.i ? "var(--color-fg)" : "none")).style("cursor", "pointer")
+      .on("pointerenter", (ev, r) => {
+        const text = String(r.prompt).replace(/\s+/g, " ");
+        tip.replaceChildren(...[["prompt", text.length > 70 ? text.slice(0, 67) + "…" : text], ["old", lfmt(r.x)], [S.ymodel, lfmt(r.y)]].map(([k, v]) => { const d = document.createElement("div"); const a = document.createElement("span"); a.className = "k"; a.textContent = k + " "; const b = document.createElement("span"); b.textContent = v; d.append(a, b); return d; }));
+        tip.hidden = false;
+        tip.style.left = Math.min(x(r.x) + 10, w - tip.offsetWidth) + "px";
+        tip.style.top = y(r.y) - 10 + "px";
+      })
+      .on("pointerleave", () => { tip.hidden = true; })
+      .on("click", (_, r) => {
+        document.getElementById("bh-prompt").value = r.i;
+        setPrompt(r.i, true);
+        dash.draw("b_scatter");
+        document.getElementById("behaviour-replay-card").scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+      });
+  });
+
+  dash.draw("b_agreelegend", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    el.replaceChildren(...c.students.map((m) => { const s = document.createElement("span"); s.style.setProperty("--sw", colorOf(c.models, m.model)); s.textContent = m.label; return s; }));
+  });
+
+  dash.draw("b_agree", (el) => {
+    const c = load();
+    if (c.status !== "ok") return failText(el, c.status);
+    const w = Math.max(240, el.clientWidth || 300), h = 240;
+    el.replaceChildren();
+    const left = 40, bottom = 34, top = 8, right = 10;
+    const cap = Math.max(10, d3.max(c.students, (m) => d3.max(c.prompts, (p) => n(p[m.model + "_agree"]))) + 2);
+    const x = d3.scaleLinear().domain([0, cap]).range([left, w - right]);
+    const y = d3.scaleLinear().domain([0, 1]).range([h - bottom, top]);
+    const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", "Share of prompts where each model matches at least k leading tokens of the teacher's answer");
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - right)).tickFormat(""));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - bottom})`).call(d3.axisBottom(x).ticks(5));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5, "%"));
+    svg.append("text").attr("class", "lbl").attr("x", w - right).attr("y", h - 4).attr("text-anchor", "end").text("leading tokens identical to the teacher's (k)");
+    const tip = (() => { const t = document.createElement("div"); t.className = "th-tip"; t.hidden = true; el.append(t); return t; })();
+    const curves = c.students.map((m) => {
+      const agree = c.prompts.map((p) => n(p[m.model + "_agree"]));
+      return { m, pts: d3.range(0, cap + 1).map((k) => [k, agree.filter((v) => v >= k).length / agree.length]) };
+    });
+    curves.forEach(({ m, pts }) => svg.append("path").datum(pts).attr("fill", "none").style("stroke", colorOf(c.models, m.model)).attr("stroke-width", 2)
+      .attr("d", d3.line().curve(d3.curveStepAfter).x((p) => x(p[0])).y((p) => y(p[1]))));
+    svg.append("rect").attr("x", left).attr("width", w - left - right).attr("height", h).attr("fill", "transparent")
+      .on("pointermove", (ev) => {
+        const [mx, my] = d3.pointer(ev);
+        const k = Math.max(0, Math.min(cap, Math.round(x.invert(mx))));
+        tip.replaceChildren(...[["at least", `${k} tokens`], ...curves.map(({ m, pts }) => [m.label, afmt(pts[k][1])])].map(([a, b]) => { const d = document.createElement("div"); const s1 = document.createElement("span"); s1.className = "k"; s1.textContent = a + " "; const s2 = document.createElement("span"); s2.textContent = b; d.append(s1, s2); return d; }));
+        tip.hidden = false;
+        tip.style.left = Math.min(mx + 12, w - tip.offsetWidth) + "px";
+        tip.style.top = Math.max(0, my - 10) + "px";
+      })
+      .on("pointerleave", () => { tip.hidden = true; });
   });
 })();
 </script>

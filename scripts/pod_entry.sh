@@ -359,6 +359,26 @@ stage_distill() {
   log "stage distill finished"
 }
 
+# compare: the distilled model gets the same chat evaluation as the others, then the old, SFT and distilled models
+# are each traced token by token on the comparison prompts and score the teacher's greedy answers, for the
+# dashboard's side-by-side view. An output already on the volume is not computed again.
+stage_compare() {
+  local old=$workspace/old-v1 teacher=$workspace/teacher/comparison.json name weights out
+  [[ -e $workspace/stages/distill.done ]] || fail "the compare stage comes after distill (stages/distill.done is missing)"
+  [[ -e $teacher ]] || fail "the compare stage needs the teacher's answers to the comparison prompts ($teacher is missing)"
+  [[ -e $old/model.safetensors ]] || fail "the compare stage reuses the old weights the evaluate stage downloaded ($old is missing)"
+  verify_old_weights "$old"
+  mkdir -p "$workspace/eval"
+  out=$workspace/eval/chat-distill.json
+  [[ -e $out ]] || chat_evaluation "$runs/distill/final" "$out" || fail "evaluate chat (distill) failed"
+  for name in old sft distill; do
+    if [[ $name == old ]]; then weights=$old; else weights=$runs/$name/final; fi
+    out=$workspace/eval/compare-$name.json
+    [[ -e $out ]] && continue
+    uv run python -m packedlm.compare --weights "$weights" --name "$name" --prompts artifacts/comparison_prompts.json --teacher "$teacher" --out "$out" || fail "compare $name failed"
+  done
+}
+
 main() {
   mkdir -p "$logs" "$data" "$runs" "$workspace/stages"
   exec > >(tee -a "$logs/$stage-$started_s.log") 2>&1
@@ -392,6 +412,10 @@ main() {
     distill)
       check_gpu_environment
       stage_distill
+      ;;
+    compare)
+      check_gpu_environment
+      stage_compare
       ;;
     *) fail "unknown stage $stage" ;;
   esac

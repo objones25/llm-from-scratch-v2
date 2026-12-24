@@ -45,6 +45,7 @@ scripts/launch.sh sft
 scripts/launch.sh evaluate
 scripts/launch.sh teacher   # optional, after sft: distillation
 scripts/launch.sh distill
+scripts/launch.sh compare
 ```
 
 Add `--dry-run` before any command to print what it would create and its maximum cost without creating anything
@@ -61,6 +62,7 @@ Add `--dry-run` before any command to print what it would create and its maximum
 | `evaluate` | Downloads the old checkpoint, runs the old-protocol cross-check, scores the pretrained weights, then scores the SFT weights and the old checkpoint as chat models. | A100 SXM, up to 2 h | $4.38 |
 | `teacher` | After `sft`. Installs `teacher/uv.lock` (vLLM) in its own environment, has OLMo 2 1B Instruct answer the 200 comparison prompts greedily, then answer the distillation prompts in chunks of 4,096 until another chunk would not fit before the stop time. See "Distillation" below. | A100 SXM, up to 2.5 h | $5.48 |
 | `distill` | After `teacher`. Packs the kept teacher answers into `/workspace/data/distill`, then runs one pass of SFT over them, starting from `/workspace/runs/sft/final`, into `/workspace/runs/distill` (W&B run `distill`). | A100 SXM, up to 1.5 h | $3.29 |
+| `compare` | After `distill`. Gives the distilled model the same chat evaluation as the others (`eval/chat-distill.json`), then traces the old, SFT and distilled models on the comparison prompts (`eval/compare-<model>.json`, see below). Outputs already on the volume are kept. | A100 SXM, up to 1 h | $2.19 |
 
 The GPU stages run on the GPU named by `PACKEDLM_GPU`: `a100` (the default, A100 SXM 80 GB at $2.19/h) or `h100`
 (H100 SXM 80 GB at $4.39/h). Both are RunPod Secure Cloud prices read on 2026-12-22 and kept in `GPU_OPTIONS` in
@@ -296,8 +298,15 @@ probabilities. It trains on the teacher's written answers instead (sequence-leve
   `comparison.json` (greedy answers to the comparison prompts) and `summary.json` (counts, tokens and seconds).
   `scripts/pull_eval.sh` downloads `eval/` without a pod; the same command with `teacher/` works for these.
 
-How many answers the 2.5 hours yield depends on vLLM's speed on the pod, which has not been measured. The teacher
-stops itself before the stop time, so a short run is not an error: `distill` trains on however many chunks exist.
+`python -m packedlm.compare` writes one file per model with its greedy answer to each comparison prompt, at most
+256 new tokens, and for every token its log-probability, the entropy of the next-token distribution and the three
+most likely tokens. The model also scores the teacher's greedy answer to the same prompt token by token, end token
+included; `summary.teacher_nll` is the mean over all of those tokens, so a lower value means a more teacher-like
+model. The dashboard's side-by-side view is built from these files and the teacher's `comparison.json`.
+
+The teacher stops itself before the stop time, so a short run is not an error: `distill` trains on however many
+chunks exist. The first run (on an H100, 2026-12-24) answered all 173,020 selected prompts in 33 minutes of
+generation and kept 167,133 answers, 64.9 million generated tokens (`teacher/summary.json`).
 
 ## Evaluate stage outputs
 

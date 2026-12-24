@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -29,10 +30,12 @@ import numpy as np
 import pandas as pd
 
 __all__ = [
+    "BEHAVIOUR_DATASETS",
     "DATASETS",
     "Runs",
     "SftRuns",
     "backtest",
+    "behaviour",
     "build",
     "cross_step",
     "dataset_documents",
@@ -1160,11 +1163,12 @@ def build(runs: Runs) -> dict[str, Rows]:
 
 def dataset_documents(blobs: Mapping[str, str], *, updated_at: str) -> dict[str, dict[str, Any]]:
     """The dashboard's ``datasets/<name>`` documents, each pointing at its uploaded file."""
-    missing = [name for name in DATASETS if name not in blobs]
+    all_sets = DATASETS | BEHAVIOUR_DATASETS
+    missing = [name for name in all_sets if name not in blobs]
     if missing:
         raise KeyError(f"no uploaded file for datasets {', '.join(missing)}")
     docs = {}
-    for name, (title, description, _) in DATASETS.items():
+    for name, (title, description, _) in all_sets.items():
         docs[f"datasets/{name}"] = {
             "title": title,
             "description": description,
@@ -1224,6 +1228,138 @@ def _fetch(run_path: str, sft_path: str, directory: Path) -> None:
     )
 
 
+# ------------------------------------------------------------------------------------------- behaviour
+
+# The models traced by `python -m packedlm.compare`, in column order: (name, label, chat evaluation file).
+# The distilled model is optional so the view can be built before the compare stage has run on it.
+STUDENTS = (
+    ("old", "Old model (v1)", "chat-old.json"),
+    ("sft", "New SFT", "chat.json"),
+    ("distill", "Distilled", "chat-distill.json"),
+)
+REQUIRED_STUDENTS = ("old", "sft")
+TEACHER_LABEL = "OLMo 2 1B Instruct (teacher)"
+BENCHMARK_NAMES = ("arc_easy", "hellaswag", "piqa")
+
+BEHAVIOUR_DATASETS: dict[str, tuple[str, str, str]] = {
+    "behaviour_models": (
+        "Models side by side: scores and behaviour",
+        "Benchmarks and SmolTalk loss (python -m packedlm.evaluate) and the trace summary (python -m packedlm.compare).",
+        "one row per model, the teacher last",
+    ),
+    "behaviour_prompts": (
+        "Comparison prompts: per-model summary",
+        "Per prompt and model: teacher-answer loss per token, tokens agreeing with the teacher, answer length.",
+        "one row per comparison prompt",
+    ),
+    "behaviour_tokens": (
+        "Comparison answers token by token",
+        "Each model's greedy answer with log-probability, entropy and runner-up tokens, and the teacher's answer.",
+        "one row per prompt and model; tlp is the teacher's answer scored by that model, end token last",
+    ),
+}
+
+
+def _agreeing_prefix(student: list[str], teacher: list[str]) -> int:
+    n = 0
+    for a, b in zip(student, teacher, strict=False):
+        if a != b:
+            break
+        n += 1
+    return n
+
+
+def behaviour(directory: Path) -> dict[str, Rows]:
+    """The side-by-side datasets from DIR/eval (compare-*.json, chat*.json) and DIR/teacher/comparison.json."""
+    teacher_path = directory / "teacher" / "comparison.json"
+    teacher = json.loads(teacher_path.read_text())
+    teacher_sha = hashlib.sha256(teacher_path.read_bytes()).hexdigest()
+    students: list[tuple[str, str, str, dict[str, Any], dict[str, Any]]] = []
+    for name, label, chat_file in STUDENTS:
+        path = directory / "eval" / f"compare-{name}.json"
+        if not path.exists():
+            if name in REQUIRED_STUDENTS:
+                raise FileNotFoundError(f"{path} is missing")
+            continue
+        trace = json.loads(path.read_text())
+        chat = json.loads((directory / "eval" / chat_file).read_text())
+        if trace["teacher_sha256"] != teacher_sha:
+            raise ValueError(f"{path} was traced against another teacher file than {teacher_path}")
+        students.append((name, label, chat_file, trace, chat))
+    for field in ("prompts_sha256", "tokenizer_sha256"):
+        if len({s[3][field] for s in students}) != 1:
+            raise ValueError(f"the compare files disagree on {field}")
+    prompts = [a["prompt"] for a in students[0][3]["answers"]]
+    if [t["prompt"] for t in teacher] != prompts or any(
+        [a["prompt"] for a in s[3]["answers"]] != prompts for s in students
+    ):
+        raise ValueError("the compare files and the teacher file do not hold the same prompts in the same order")
+
+    models: Rows = []
+    for name, label, chat_file, trace, chat in students:
+        row: dict[str, Any] = {"model": name, "label": label}
+        for bench in BENCHMARK_NAMES:
+            b = chat["benchmarks"][bench]
+            row |= {bench: b["score"], f"{bench}_lo": b["interval"][0], f"{bench}_hi": b["interval"][1]}
+        row |= {
+            "smoltalk_loss": chat["losses"]["smoltalk_loss"]["value"],
+            "teacher_nll": trace["summary"]["teacher_nll"],
+            "finished": trace["summary"]["stopped"],
+            "answers": len(trace["answers"]),
+            "mean_tokens": sig(np.mean([len(a["tokens"]) for a in trace["answers"]]), 4),
+            "mean_entropy": trace["summary"]["mean_entropy"],
+            "max_new_tokens": trace["max_new_tokens"],
+            "weights_sha256": trace["weights_sha256"],
+            "git_commit": trace["git_commit"],
+            "source": f"eval/compare-{name}.json, eval/{chat_file}",
+        }
+        models.append(row)
+    teacher_tokens = [a["teacher_tokens"] for a in students[0][3]["answers"]]
+    models.append(
+        {
+            "model": "teacher",
+            "label": TEACHER_LABEL,
+            **{b: None for b in BENCHMARK_NAMES},
+            "smoltalk_loss": None,
+            "teacher_nll": None,
+            "finished": sum(t["finish_reason"] == "stop" for t in teacher),
+            "answers": len(teacher),
+            "mean_tokens": sig(np.mean([len(t) for t in teacher_tokens]), 4),
+            "mean_entropy": None,
+            "source": "teacher/comparison.json (python -m packedlm.teacher, greedy)",
+        }
+    )
+
+    prompt_rows: Rows = []
+    token_rows: Rows = []
+    for i, prompt in enumerate(prompts):
+        row = {"i": i, "prompt": prompt, "teacher_tokens": len(teacher_tokens[i])}
+        for name, _, _, trace, _ in students:
+            a = trace["answers"][i]
+            scores = a["teacher_logprob"]
+            row |= {
+                f"{name}_nll": sig(-sum(scores) / len(scores), 4),
+                f"{name}_agree": _agreeing_prefix(a["tokens"], teacher_tokens[i]),
+                f"{name}_tokens": len(a["tokens"]),
+                f"{name}_stopped": a["stopped"],
+            }
+            token_rows.append(
+                {
+                    "i": i,
+                    "model": name,
+                    "t": a["tokens"],
+                    "lp": [round(x, 2) for x in a["logprob"]],
+                    "h": [round(x, 2) for x in a["entropy"]],
+                    "alt": [[[t, round(lp, 2)] for t, lp in step[1:]] for step in a["top"]],
+                    "stop": a["stopped"],
+                    "tlp": [round(x, 2) for x in scores],
+                }
+            )
+        token_rows.append({"i": i, "model": "teacher", "t": teacher_tokens[i]})
+        prompt_rows.append(row)
+    return {"behaviour_models": models, "behaviour_prompts": prompt_rows, "behaviour_tokens": token_rows}
+
+
 def _load(directory: Path) -> tuple[Runs, dict[str, Any]]:
     manifest = json.loads((directory / "manifest.json").read_text())
     runs = Runs(
@@ -1252,6 +1388,18 @@ def _build(directory: Path) -> None:
     out.mkdir(exist_ok=True)
     code = Path(__file__).read_text()
     snapshot = data["summary"][0]["snapshot"]
+    for name, rows in behaviour(directory).items():
+        meta = [
+            {
+                "label": "Files",
+                "value": ", ".join(
+                    sorted({str(r["source"]) for r in rows if "source" in r}) or ["eval/compare-*.json"]
+                ),
+            },
+            {"label": "Rows", "value": BEHAVIOUR_DATASETS[name][2]},
+            {"label": "health_report.py", "value": code, "type": "code", "lang": "python"},
+        ]
+        (out / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}, allow_nan=False, ensure_ascii=False))
     for name, rows in data.items():
         sft_set = name.startswith("sft_")
         meta = [
@@ -1280,7 +1428,9 @@ def _docs(directory: Path, blobs_path: Path) -> None:
         (docs / f"{path.replace('/', '__')}.json").write_text(json.dumps(doc))
     (docs / "dash__meta.json").write_text(json.dumps({"title": DASHBOARD_TITLE}))
     (docs / "files__index.html.json").write_text(json.dumps({"text": PAGE.read_text()}))
-    print(f"wrote {len(DATASETS) + 2} documents to {docs}; file names are document paths with / as __")
+    print(
+        f"wrote {len(DATASETS) + len(BEHAVIOUR_DATASETS) + 2} documents to {docs}; file names are document paths with / as __"
+    )
 
 
 def main(argv: list[str] | None = None) -> None:

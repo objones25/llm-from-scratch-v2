@@ -290,9 +290,10 @@ def test_build_refuses_an_unknown_gpu(runs: "hr.Runs") -> None:
 
 
 def test_dataset_documents_point_at_their_uploads(tmp_path: Path) -> None:
-    blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(hr.DATASETS)}
+    every = hr.DATASETS | hr.BEHAVIOUR_DATASETS
+    blobs = {name: f"/_blob/{i:032x}" for i, name in enumerate(every)}
     docs = hr.dataset_documents(blobs, updated_at="2026-12-23T20:00:00+00:00")
-    assert set(docs) == {f"datasets/{n}" for n in hr.DATASETS}
+    assert set(docs) == {f"datasets/{n}" for n in every}
     for name, doc in docs.items():
         src = doc["source"]
         assert src["url"] == blobs[name.split("/")[1]]
@@ -390,3 +391,130 @@ def test_sft_old_point_is_missing_when_the_old_run_saw_fewer_tokens(runs: "hr.Ru
     row = hr.build(dataclasses.replace(runs, sft=dataclasses.replace(runs.sft, old_history=short)))["sft_summary"][0]
     assert row["old_val_at_new_tokens"] is None
     assert row["old_gain_after_new_tokens"] is None
+
+
+# --- behaviour: the side-by-side comparison --------------------------------------------------------------------
+
+B_PROMPTS = ["Say hi.", "Count to two."]
+
+
+def _compare_file(
+    name: str, answers: list[tuple[list[str], bool]], *, teacher_sha: str = "t" * 64
+) -> dict[str, object]:
+    rows = []
+    for prompt, (tokens, stopped) in zip(B_PROMPTS, answers, strict=True):
+        rows.append(
+            {
+                "prompt": prompt,
+                "answer": "".join(tokens),
+                "stopped": stopped,
+                "tokens": tokens,
+                "logprob": [-0.1234] * len(tokens),
+                "entropy": [0.5] * len(tokens),
+                "top": [[[t, -0.1234], ["x", -3.0], [None, -4.0]] for t in tokens],
+                "teacher_tokens": ["Hi", "!", "\n"],
+                "teacher_logprob": [-1.0, -2.0, -0.5, -0.25],
+            }
+        )
+    return {
+        "name": name,
+        "weights_sha256": name * 4,
+        "tokenizer_sha256": "k" * 64,
+        "git_commit": "c" * 40,
+        "prompts_sha256": "p" * 64,
+        "teacher_sha256": teacher_sha,
+        "max_new_tokens": 256,
+        "summary": {"teacher_nll": 0.9375, "stopped": sum(s for _, s in answers), "mean_entropy": 0.5},
+        "answers": rows,
+    }
+
+
+def _chat_file(arc: float) -> dict[str, object]:
+    bench = {"score": arc, "interval": [arc - 0.02, arc + 0.02], "chance": 0.25, "n": 100}
+    return {
+        "benchmarks": {"arc_easy": bench, "hellaswag": bench, "piqa": bench},
+        "losses": {"smoltalk_loss": {"value": 1.1}},
+        "weights_sha256": "w" * 64,
+    }
+
+
+@pytest.fixture
+def behaviour_dir(tmp_path: Path) -> Path:
+    (tmp_path / "eval").mkdir()
+    (tmp_path / "teacher").mkdir()
+    teacher = [{"prompt": p, "answer": "Hi!", "finish_reason": "stop", "n_tokens": 2} for p in B_PROMPTS]
+    (tmp_path / "teacher" / "comparison.json").write_text(json.dumps(teacher))
+    sha = hr.hashlib.sha256((tmp_path / "teacher" / "comparison.json").read_bytes()).hexdigest()
+    files = {
+        "old": _compare_file("old", [(["Hello", " there"], True), (["one", " one", " one"], False)], teacher_sha=sha),
+        "sft": _compare_file("sft", [(["Hi", " there"], True), (["one", ",", " two"], True)], teacher_sha=sha),
+    }
+    for name, body in files.items():
+        (tmp_path / "eval" / f"compare-{name}.json").write_text(json.dumps(body))
+    (tmp_path / "eval" / "chat-old.json").write_text(json.dumps(_chat_file(0.44)))
+    (tmp_path / "eval" / "chat.json").write_text(json.dumps(_chat_file(0.48)))
+    return tmp_path
+
+
+def test_behaviour_has_a_row_per_model_with_its_benchmarks_and_the_teacher_last(behaviour_dir: Path) -> None:
+    data = hr.behaviour(behaviour_dir)
+
+    models = data["behaviour_models"]
+    assert [m["model"] for m in models] == ["old", "sft", "teacher"]
+    old = models[0]
+    assert old["arc_easy"] == pytest.approx(0.44)
+    assert old["arc_easy_lo"] == pytest.approx(0.42)
+    assert old["smoltalk_loss"] == pytest.approx(1.1)
+    assert old["teacher_nll"] == pytest.approx(0.9375)
+    assert old["finished"] == 1
+    assert old["source"] == "eval/compare-old.json, eval/chat-old.json"
+    assert models[2]["finished"] == 2
+    assert models[2]["arc_easy"] is None
+
+
+def test_behaviour_measures_how_long_each_answer_agrees_with_the_teachers(behaviour_dir: Path) -> None:
+    prompts = hr.behaviour(behaviour_dir)["behaviour_prompts"]
+
+    assert [p["i"] for p in prompts] == [0, 1]
+    assert prompts[0]["old_agree"] == 0
+    assert prompts[0]["sft_agree"] == 1  # "Hi" matches, then " there" differs from "!"
+    assert prompts[0]["old_nll"] == pytest.approx(0.9375)
+    assert prompts[1]["old_stopped"] is False
+    assert prompts[1]["teacher_tokens"] == 3
+
+
+def test_behaviour_tokens_keep_each_answer_and_the_teacher_scored_by_each_model(behaviour_dir: Path) -> None:
+    tokens = hr.behaviour(behaviour_dir)["behaviour_tokens"]
+
+    assert [(r["i"], r["model"]) for r in tokens] == [
+        (0, "old"),
+        (0, "sft"),
+        (0, "teacher"),
+        (1, "old"),
+        (1, "sft"),
+        (1, "teacher"),
+    ]
+    old = tokens[0]
+    assert old["t"] == ["Hello", " there"]
+    assert old["lp"] == pytest.approx([-0.12, -0.12])
+    assert [t for t, _ in old["alt"][0]] == ["x", None]  # the chosen token is not repeated
+    assert [lp for _, lp in old["alt"][0]] == pytest.approx([-3.0, -4.0])
+    assert old["tlp"] == pytest.approx([-1.0, -2.0, -0.5, -0.25])
+    assert tokens[2]["t"] == ["Hi", "!", "\n"]
+
+
+def test_behaviour_refuses_files_made_from_a_different_teacher_file(behaviour_dir: Path) -> None:
+    path = behaviour_dir / "eval" / "compare-sft.json"
+    body = json.loads(path.read_text())
+    body["teacher_sha256"] = "0" * 64
+    path.write_text(json.dumps(body))
+
+    with pytest.raises(ValueError, match="teacher"):
+        hr.behaviour(behaviour_dir)
+
+
+def test_behaviour_needs_the_old_and_new_models(behaviour_dir: Path) -> None:
+    (behaviour_dir / "eval" / "compare-sft.json").unlink()
+
+    with pytest.raises(FileNotFoundError, match="compare-sft"):
+        hr.behaviour(behaviour_dir)
