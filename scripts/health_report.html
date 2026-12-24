@@ -453,17 +453,21 @@
     const y = (opt.ylog ? d3.scaleLog() : d3.scaleLinear()).domain(opt.ydomain || yExt).range([h - 26, 8]);
     if (!opt.ylog && !opt.ydomain) y.nice();
     const yFmt = opt.yfmt || (opt.ylog ? d3.format(".3~g") : d3.format("~s"));
+    // A log axis gets a tick at every 1-9 multiple; keep 1, 2 and 5 so each gridline has a label.
+    const logTicks = opt.ylog ? y.ticks(5).filter((v) => { const m = v / 10 ** Math.floor(Math.log10(v) + 1e-9); return [1, 2, 5].some((k) => Math.abs(m - k) < 1e-6); }) : null;
+    const tv = logTicks && logTicks.length >= 2 ? logTicks : null;
+    const yAxis = () => (tv ? d3.axisLeft(y).tickValues(tv).tickFormat(yFmt) : d3.axisLeft(y).ticks(5, yFmt));
     const svg = d3.select(el).append("svg").attr("height", h).attr("role", "img").attr("aria-label", opt.label);
-    const probe = svg.append("g").attr("class", "axis").call(d3.axisLeft(y).ticks(5, yFmt));
+    const probe = svg.append("g").attr("class", "axis").call(yAxis());
     const left = Math.ceil(probe.node().getBBox().width) + 6;
     probe.remove();
     const right = 10;
     const xExt = opt.xdomain || d3.extent(all, (d) => d[0]);
     const x = (opt.xlog ? d3.scaleLog() : d3.scaleLinear()).domain(xExt).range([left, w - right]);
     const xt = Math.max(2, Math.floor((w - left) / 80));
-    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5).tickSize(-(w - left - right)).tickFormat(""));
+    svg.append("g").attr("class", "grid").attr("transform", `translate(${left},0)`).call(yAxis().tickSize(-(w - left - right)).tickFormat(""));
     svg.append("g").attr("class", "axis").attr("transform", `translate(0,${h - 26})`).call(d3.axisBottom(x).ticks(xt, opt.xfmt || "~s"));
-    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(d3.axisLeft(y).ticks(5, yFmt));
+    svg.append("g").attr("class", "axis").attr("transform", `translate(${left},0)`).call(yAxis());
     (opt.bands || []).forEach((b) => {
       const pts = b.rows.filter((r) => r[b.lo] != null);
       svg.append("path").datum(pts).style("fill", b.color).attr("opacity", 0.18)
@@ -918,7 +922,7 @@
   const { failText, tipFor, sizeOf, fmt } = window.th;
   const LOG = new Set(["residual_norm", "q_proj_output_norm", "k_proj_output_norm", "v_proj_output_norm", "out_proj_output_norm", "w_down_output_norm", "grad_norm", "update_to_weight", "max_attention_logit"]);
   const state = { metric: "residual_norm", rownorm: false };
-  document.querySelectorAll("#th-metric").forEach((sel) => sel.addEventListener("change", () => { state.metric = sel.value; dash.draw("heatmap"); dash.draw("profile"); dash.draw("sft_profile"); }));
+  document.querySelectorAll("#th-metric").forEach((sel) => sel.addEventListener("change", () => { state.metric = sel.value; ["heatmap", "profile", "sft_profile", "profilelegend", "sft_profilelegend"].forEach((k) => dash.draw(k)); }));
   document.querySelectorAll("#th-rownorm").forEach((cb) => cb.addEventListener("change", () => { state.rownorm = cb.checked; dash.draw("heatmap"); }));
   const vfmt = (m) => (m === "update_to_weight" ? d3.format(".2e") : m === "inactive_gate_share" ? d3.format(".1%") : d3.format(".4~g"));
   const depthColor = (b) => d3.interpolateViridis(b / 19);
@@ -977,11 +981,16 @@
     const d = dash.data(id);
     return d.status === "ok" ? [...new Set(d.data.map((r) => +r.step))].sort((a, b) => a - b) : [];
   };
-  const stepColor = (i, n) => d3.interpolateViridis(0.1 + (0.8 * i) / Math.max(1, n - 1));
+  // From 0.35: the dark end of viridis is near-black and disappears on the dark theme.
+  const stepColor = (i, n) => d3.interpolateViridis(0.35 + (0.6 * i) / Math.max(1, n - 1));
 
+  const profileMetric = () => (state.metric === "inactive_gate_share" ? "residual_norm" : state.metric);
   const profileLegend = (id) => (el) => {
     const steps = profileSteps(id);
-    el.replaceChildren(...steps.map((s, i) => {
+    const opt = document.querySelector(`#th-metric option[value="${profileMetric()}"]`);
+    const name = document.createElement("b");
+    name.textContent = opt ? opt.textContent : profileMetric();
+    el.replaceChildren(name, ...steps.map((s, i) => {
       const sp = document.createElement("span");
       sp.style.setProperty("--sw", stepColor(i, steps.length));
       sp.textContent = "step " + fmt.int(s);
@@ -994,7 +1003,7 @@
   const profileChart = (id) => (el) => {
     const d = dash.data(id);
     if (d.status !== "ok") return failText(el, d.status);
-    const m = state.metric === "inactive_gate_share" ? "residual_norm" : state.metric;
+    const m = profileMetric();
     const steps = profileSteps(id);
     const rows = d.data.map((r) => ({ step: +r.step, block: +r.block, v: r[m] == null ? null : +r[m] }));
     window.th.lineChart(el, {
